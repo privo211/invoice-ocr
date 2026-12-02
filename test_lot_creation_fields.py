@@ -7,6 +7,7 @@ import types
 import pytest
 import requests
 from jinja2 import Environment, FileSystemLoader
+from vendor_extractors.nunhems import NunhemsInvoiceError
 
 
 class _Response:
@@ -68,8 +69,8 @@ def app_module(monkeypatch):
         ),
         "vendor_extractors.nunhems": _module(
             "vendor_extractors.nunhems",
+            NunhemsInvoiceError=NunhemsInvoiceError,
             extract_nunhems_data_from_bytes=no_items,
-            find_best_nunhems_package_description=no_op,
         ),
     }
     for name, module in fake_modules.items():

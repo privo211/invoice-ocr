@@ -17,8 +17,8 @@ TRACKING_LABEL = re.compile(
     r"(?:\s+(?:Numbers?|Nos?\.?|ID))?\s*#?\s*:?", re.I
 )
 PO_LABEL = re.compile(
-    r"^\s*(?:Customer\s+)?(?:Purchase\s+Order|P\.?\s*O\.?)"
-    r"(?:\s+(?:Number|No\.?))?\s*#?\s*:?", re.I
+    r"^\s*(?:Your\s+Order\s+Number\s*/\s*Date|(?:Customer\s+)?(?:Purchase\s+Order|P\.?\s*O\.?)"
+    r"(?:\s+(?:Number|No\.?))?)\s*#?\s*:?", re.I
 )
 INVOICE_LABEL = re.compile(
     r"^\s*Invoice(?:\s+(?:Number|No\.?))?\s*#?\s*:?"

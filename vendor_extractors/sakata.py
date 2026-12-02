@@ -394,24 +394,23 @@ def get_bc_token(client_id, client_secret, tenant_id):
     resp.raise_for_status()
     return resp.json()["access_token"]
 
-token = get_bc_token(
-    client_id=CLIENT_ID,
-    client_secret=CLIENT_SECRET,
-    tenant_id=BC_TENANT
-)
-
-_items_cache = None
+_items_cache = {}
 
 @timed_func("load_all_items")
-def load_all_items(force: bool = False) -> list[dict]:
-    global _items_cache
-    if _items_cache is not None and not force:
-        return _items_cache
+def load_all_items(
+    force: bool = False, *, environment=BC_ENV, company=BC_COMPANY, access_token=None,
+) -> list[dict]:
+    target = (environment, company)
+    if target in _items_cache and not force:
+        return _items_cache[target]
+
+    if not access_token:
+        access_token = get_bc_token(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, tenant_id=BC_TENANT)
 
     base_url = (
         f"https://api.businesscentral.dynamics.com/v2.0/"
-        f"{BC_TENANT}/{BC_ENV}/ODataV4/"
-        f"Company('{BC_COMPANY}')/FilteredItems"
+        f"{BC_TENANT}/{environment}/ODataV4/"
+        f"Company('{company}')/FilteredItems"
     )
 
     params = {
@@ -419,33 +418,34 @@ def load_all_items(force: bool = False) -> list[dict]:
         "$orderby": "No"
     }
     headers = {
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {access_token}",
         "Accept": "application/json;odata.metadata=none"
     }
-    resp = requests.get(base_url, params=params, headers=headers)
+    resp = requests.get(base_url, params=params, headers=headers, timeout=15)
     resp.raise_for_status()
-    _items_cache = resp.json().get("value", [])
-    return _items_cache
+    _items_cache[target] = resp.json().get("value", [])
+    return _items_cache[target]
 
 _pkg_desc_list = None
 
 @timed_func("load_package_descriptions")
-def load_package_descriptions(token: str) -> list[str]:
+def load_package_descriptions(token: str, *, environment=BC_ENV, company=BC_COMPANY) -> list[str]:
     global _pkg_desc_list
-    if _pkg_desc_list is not None:
+    default_target = (environment, company) == (BC_ENV, BC_COMPANY)
+    if default_target and _pkg_desc_list is not None:
         return _pkg_desc_list
 
     odata_url = (
         f"https://api.businesscentral.dynamics.com/v2.0/"
-        f"{BC_TENANT}/{BC_ENV}/ODataV4/"
-        f"Company('{BC_COMPANY}')/Package_Descriptions_List_Excel"
+        f"{BC_TENANT}/{environment}/ODataV4/"
+        f"Company('{company}')/Package_Descriptions_List_Excel"
     )
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json"
     }
     try:
-        resp = requests.get(odata_url, headers=headers)
+        resp = requests.get(odata_url, headers=headers, timeout=15)
         resp.raise_for_status()
         payload = resp.json()
         rows = payload.get("value", [])
@@ -454,8 +454,10 @@ def load_package_descriptions(token: str) -> list[str]:
             pkg_desc = row.get("Package_Description")
             if pkg_desc:
                 desc_set.add(pkg_desc.strip().upper())
-        _pkg_desc_list = sorted(desc_set)
-        return _pkg_desc_list
+        descriptions = sorted(desc_set)
+        if default_target:
+            _pkg_desc_list = descriptions
+        return descriptions
     except requests.exceptions.RequestException as e:
         logger.error(f"Failed to load package descriptions: {e}")
         return []
@@ -491,9 +493,10 @@ def find_best_package_description(vendor_desc: str) -> str:
 _po_cache = {}
 
 @timed_func("get_po_items")
-def get_po_items(po_number, token):
-    if po_number in _po_cache:
-        return _po_cache[po_number]
+def get_po_items(po_number, token, *, environment=BC_ENV, company="Stokes%20Seeds%20Limited"):
+    cache_key = (environment, company, po_number)
+    if cache_key in _po_cache:
+        return _po_cache[cache_key]
 
     po_numbers = [po.strip() for po in po_number.split("|") if po.strip()]
     if not po_numbers: return []
@@ -506,15 +509,15 @@ def get_po_items(po_number, token):
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     
     url_main = (
-        f"https://api.businesscentral.dynamics.com/v2.0/{BC_TENANT}/{BC_ENV}"
-        f"/ODataV4/Company('Stokes%20Seeds%20Limited')/PurchaseOrderQuery?$filter={filter_clause}"
+        f"https://api.businesscentral.dynamics.com/v2.0/{BC_TENANT}/{environment}"
+        f"/ODataV4/Company('{company}')/PurchaseOrderQuery?$filter={filter_clause}"
     )
     
     data = []
     seen = set()
 
     try:
-        response = requests.get(url_main, headers=headers)
+        response = requests.get(url_main, headers=headers, timeout=15)
         if response.status_code == 200:
             for item in response.json().get("value", []):
                 no = item.get("ItemNumber")
@@ -525,11 +528,11 @@ def get_po_items(po_number, token):
 
     if not data:
         url_archive = (
-            f"https://api.businesscentral.dynamics.com/v2.0/{BC_TENANT}/{BC_ENV}"
-            f"/ODataV4/Company('Stokes%20Seeds%20Limited')/ArchivePurchaseOrderQuery?$filter={filter_clause}"
+            f"https://api.businesscentral.dynamics.com/v2.0/{BC_TENANT}/{environment}"
+            f"/ODataV4/Company('{company}')/ArchivePurchaseOrderQuery?$filter={filter_clause}"
         )
         try:
-            response = requests.get(url_archive, headers=headers)
+            response = requests.get(url_archive, headers=headers, timeout=15)
             if response.status_code == 200:
                 seen = set()
                 for item in response.json().get("value", []):
@@ -539,7 +542,8 @@ def get_po_items(po_number, token):
                     data.append({"No": no, "Description": item.get("ItemDescription", "")})
         except Exception: pass
 
-    _po_cache[po_number] = data
+    if data:
+        _po_cache[cache_key] = data
     return data
 
 def convert_to_alpha2(country_value: str) -> str:

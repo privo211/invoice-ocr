@@ -61,10 +61,10 @@ def offline_upload_app(app_module, monkeypatch):
         raise AssertionError("Tracking workflow tests must not make network requests")
 
     monkeypatch.setattr(requests.sessions.Session, "request", block_network)
-    monkeypatch.setattr(app_module, "token_is_valid", lambda token: True)
-    monkeypatch.setattr(app_module, "load_package_descriptions", lambda token: ["1,000 SEEDS"])
-    monkeypatch.setattr(app_module, "load_treatments", lambda endpoint, token: [])
-    monkeypatch.setattr(app_module, "get_po_items", lambda pos, token: [
+    monkeypatch.setattr(app_module, "token_is_valid", lambda token, **kwargs: True)
+    monkeypatch.setattr(app_module, "load_package_descriptions", lambda token, **kwargs: ["1,000 SEEDS"])
+    monkeypatch.setattr(app_module, "load_treatments", lambda endpoint, token, **kwargs: [])
+    monkeypatch.setattr(app_module, "get_po_items", lambda pos, token, **kwargs: [
         {"No": "1750286-MS", "Description": "SAMPLE SEEDS"},
     ])
     monkeypatch.setattr(app_module, "find_best_bc_item_match", lambda *args, **kwargs: "1750286-MS")

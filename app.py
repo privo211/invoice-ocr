@@ -7,6 +7,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 import os
 import json
 import re
+from math import isfinite
 import fitz
 import requests
 from datetime import datetime, timedelta
@@ -28,7 +29,7 @@ from vendor_extractors.kamterter_us import (
 from vendor_extractors.kamterter_shipping import extract_kamterter_shipping_data_from_bytes
 from vendor_extractors.seminis import extract_seminis_data_from_bytes, find_best_seminis_package_description
 from vendor_extractors.syngenta import extract_syngenta_data_from_bytes
-from vendor_extractors.nunhems import extract_nunhems_data_from_bytes, find_best_nunhems_package_description
+from vendor_extractors.nunhems import NunhemsInvoiceError, extract_nunhems_data_from_bytes
 from vendor_extractors.tracking import prefill_tracking_numbers, merge_tracking_metadata
 import time
 import logging
@@ -310,18 +311,18 @@ def timed_patch(url, **kwargs):
 
 # Token validation
 @timed_func("token_is_valid")
-def token_is_valid(access_token: str) -> bool:
+def token_is_valid(access_token: str, *, environment="Production") -> bool:
     if not access_token:
         return False
     test_url = (
         f"https://api.businesscentral.dynamics.com/v2.0/"
-        f"{BC_TENANT}/Production/ODataV4/"
+        f"{BC_TENANT}/{environment}/ODataV4/"
         f"Company('{BC_COMPANY}')/Items?$top=1"
     )
     try:
         resp = timed_get(
             test_url,
-            headers={"Authorization": f"Bearer {access_token}"}
+            headers={"Authorization": f"Bearer {access_token}"}, timeout=15,
         )
         return resp.status_code == 200
     except requests.exceptions.RequestException:
@@ -599,6 +600,13 @@ def aggregate_duplicate_lots(grouped_results: dict, vendor: str) -> dict:
 @app.route("/api/items")
 def api_items():
     from vendor_extractors.sakata import load_all_items
+    if request.args.get("vendor") == "nunhems":
+        token = session.get("user_token")
+        if not token:
+            return jsonify({"message": "Sign in to look up Nunhems items."}), 401
+        return jsonify(load_all_items(
+            environment=get_bc_env("nunhems"), company=BC_COMPANY, access_token=token,
+        ))
     return jsonify(load_all_items())
 
 @app.route("/bc-options")
@@ -619,7 +627,13 @@ def bc_options():
 
     try:
         from vendor_extractors.sakata import get_po_items
-        opts = get_po_items(po, session.get("user_token"))
+        user_token = session.get("user_token")
+        if request.args.get("vendor") == "nunhems":
+            if not user_token:
+                return jsonify({"message": "Sign in to look up Nunhems purchase orders."}), 401
+            opts = get_po_items(po, user_token, environment=get_bc_env("nunhems"), company=BC_COMPANY)
+        else:
+            opts = get_po_items(po, user_token)
     except Exception as e:
         app.logger.error("bc-options lookup failed: %s", str(e))
         return jsonify([{"No": "ERROR", "Description": str(e)}])
@@ -630,12 +644,13 @@ def bc_options():
 _treatments_cache = {}
 
 @timed_func("load_treatments")
-def load_treatments(endpoint: str, token: str) -> list[str]:
-    if endpoint in _treatments_cache:
-        return _treatments_cache[endpoint]
+def load_treatments(endpoint: str, token: str, *, environment="Production") -> list[str]:
+    cache_key = (environment, endpoint)
+    if cache_key in _treatments_cache:
+        return _treatments_cache[cache_key]
     
     # Validate token
-    if not token_is_valid(token):
+    if not token_is_valid(token, environment=environment):
         cache = load_cache()
         msal_app = build_msal_app(cache)
         app.logger.warning(f"Invalid token for endpoint {endpoint}, attempting refresh")
@@ -653,7 +668,7 @@ def load_treatments(endpoint: str, token: str) -> list[str]:
 
     url = (
         f"https://api.businesscentral.dynamics.com/v2.0/"
-        f"{BC_TENANT}/Production/ODataV4/"
+        f"{BC_TENANT}/{environment}/ODataV4/"
         f"Company('{BC_COMPANY}')/{endpoint}"
     )
     headers = {
@@ -661,10 +676,10 @@ def load_treatments(endpoint: str, token: str) -> list[str]:
         "Accept": "application/json"
     }
     try:
-        resp = timed_get(url, headers=headers)
+        resp = timed_get(url, headers=headers, timeout=15)
         rows = resp.json().get("value", [])
         treatments = [r["Treatment_Name"].strip() for r in rows if r.get("Treatment_Name")]
-        _treatments_cache[endpoint] = treatments
+        _treatments_cache[cache_key] = treatments
         return treatments
     except requests.exceptions.RequestException as e:
         app.logger.error(f"Failed to load treatments from {endpoint}: {e}")
@@ -802,13 +817,14 @@ def fix_stats():
 @timed_func("index handler")
 def index():
     user_token = session.get("user_token")
-    vendor = request.form.get("vendor") if request.method == "POST" else None
-    if vendor != "kamterter_us" and not token_is_valid(user_token):
-        session.pop("user_token", None)
-        session.pop("user_name", None)
-        return redirect(url_for("sign_in"))
-
     if request.method == "POST":
+        vendor = request.form.get("vendor")
+        environment = get_bc_env(vendor) if vendor == "nunhems" else "Production"
+        if vendor != "kamterter_us" and not token_is_valid(user_token, environment=environment):
+            session.pop("user_token", None)
+            session.pop("user_name", None)
+            return redirect(url_for("sign_in"))
+
         files = request.files.getlist("pdfs")
                 
         pdf_files = []
@@ -961,12 +977,21 @@ def index():
             )
         
         elif vendor == "nunhems":
-            # 1. Load shared data from BC first
-            pkg_descs = load_package_descriptions(user_token)
-            treatments1 = load_treatments("Lot_Treatments_Card_Excel", user_token)
-            treatments2 = load_treatments("Lot_Treatments_Card_2_Excel", user_token)
+            bc_environment = environment
+            bc_target = {"environment": bc_environment, "company": BC_COMPANY}
+            pkg_descs = load_package_descriptions(user_token, **bc_target)
+            try:
+                grouped_results = extract_nunhems_data_from_bytes(pdf_files, pkg_descs)
+                if not grouped_results:
+                    raise NunhemsInvoiceError("No Nunhems invoice lines were found in the uploaded PDFs.")
+            except NunhemsInvoiceError as exc:
+                return render_template(
+                    "message.html", title="Nunhems invoice needs review",
+                    message=str(exc), action_endpoint="index", action_label="Back to Invoice Processor",
+                ), 422
+            treatments1 = load_treatments("Lot_Treatments_Card_Excel", user_token, environment=bc_environment)
+            treatments2 = load_treatments("Lot_Treatments_Card_2_Excel", user_token, environment=bc_environment)
 
-            grouped_results = extract_nunhems_data_from_bytes(pdf_files, pkg_descs)
             prefill_tracking_numbers(grouped_results, pdf_files, vendor)
             
             # Aggregate duplicate lots
@@ -975,19 +1000,16 @@ def index():
             # 3. Create a flat list for post-processing
             all_items_flat = [item for items_list in final_grouped_results.values() for item in items_list]
 
-            # 4. Fetch all PO data at once
-            all_pos = set(item.get("PurchaseOrder") for item in all_items_flat if item.get("PurchaseOrder"))
-            po_items_for_all = []
-            if all_pos:
+            all_pos = {item["PurchaseOrder"] for item in all_items_flat if item.get("PurchaseOrder")}
+            po_items_by_order = {}
+            for po in all_pos:
                 try:
-                    po_items_for_all = get_po_items("|".join(all_pos), user_token)
+                    po_items_by_order[po] = get_po_items(po, user_token, **bc_target)
                 except Exception as e:
                     app.logger.error(f"Failed to fetch PO items for Nunhems: {e}")
-                    po_items_for_all = [{"No": "ERROR", "Description": str(e)}]
 
-            # 5. Enrich each item with PO options and package description
             for item in all_items_flat:
-                item["BCOptions"] = po_items_for_all if item.get("PurchaseOrder") else []
+                item["BCOptions"] = po_items_by_order.get(item.get("PurchaseOrder"), [])
                 vendor_desc = item.get("VendorItemDescription", "")
                 item["SuggestedBCItemNo"] = find_best_bc_item_match(vendor_desc, item["BCOptions"], vendor=vendor)
             
@@ -997,7 +1019,8 @@ def index():
                 items=final_grouped_results,
                 treatments1=treatments1,
                 treatments2=treatments2,
-                pkg_descs=pkg_descs
+                pkg_descs=pkg_descs,
+                bc_environment=bc_environment,
             )
 
         elif vendor == "syngenta":
@@ -1590,7 +1613,15 @@ def create_lot():
     inert          = parse_decimal(data.get("Inert"))
     grower_germ    = parse_decimal(data.get("GrowerGerm"))
     usd_cost_val   = parse_decimal(data.get("USD_Actual_Cost_$"))
-    original_received_qty = parse_integer(data.get("TotalQuantity"))
+    raw_quantity = normalize_text(data.get("TotalQuantity"))
+    if vendor.lower() == "nunhems" and raw_quantity:
+        original_received_qty = parse_decimal(raw_quantity)
+        if original_received_qty is None or not isfinite(original_received_qty):
+            return jsonify({"status": "error", "message": "Original Received Qty. must be a number."}), 400
+        if original_received_qty.is_integer():
+            original_received_qty = int(original_received_qty)
+    else:
+        original_received_qty = parse_integer(data.get("TotalQuantity"))
 
     raw_date            = normalize_text(data.get("CurrentGermDate"))
     raw_grower_date     = normalize_text(data.get("GrowerGermDate"))

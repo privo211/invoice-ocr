@@ -1276,13 +1276,12 @@ import fitz
 import requests
 import time
 import pycountry
+from collections import defaultdict
 from datetime import datetime
+from decimal import Decimal
 from difflib import get_close_matches
 from typing import Dict, List, Optional, Tuple
 from db_logger import log_processing_event
-
-AZURE_ENDPOINT = os.getenv("AZURE_ENDPOINT")
-AZURE_KEY      = os.getenv("AZURE_KEY")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1346,19 +1345,24 @@ def _extract_text_with_azure_ocr(pdf_content: bytes) -> List[List[str]]:
     Send PDF to Azure Form Recognizer and return PER-PAGE results.
     Returns List[List[str]] — one inner list per PDF page.
     """
-    if not AZURE_ENDPOINT or not AZURE_KEY:
+    endpoint = os.getenv("AZURE_ENDPOINT", "").rstrip("/")
+    key = os.getenv("AZURE_KEY")
+    if not endpoint or not key:
         raise ValueError("Azure OCR credentials are not set.")
-    headers = {"Ocp-Apim-Subscription-Key": AZURE_KEY, "Content-Type": "application/pdf"}
+    headers = {"Ocp-Apim-Subscription-Key": key, "Content-Type": "application/pdf"}
     response = requests.post(
-        f"{AZURE_ENDPOINT}formrecognizer/documentModels/prebuilt-layout:analyze?api-version=2023-07-31",
-        headers=headers, data=pdf_content,
+        f"{endpoint}/formrecognizer/documentModels/prebuilt-layout:analyze?api-version=2023-07-31",
+        headers=headers, data=pdf_content, timeout=30,
     )
+    response.raise_for_status()
     if response.status_code != 202:
-        raise RuntimeError(f"OCR request failed: {response.text}")
+        raise RuntimeError("Azure did not accept Nunhems OCR")
     op_url = response.headers["Operation-Location"]
     for _ in range(30):
         time.sleep(1.5)
-        result = requests.get(op_url, headers={"Ocp-Apim-Subscription-Key": AZURE_KEY}).json()
+        result_response = requests.get(op_url, headers={"Ocp-Apim-Subscription-Key": key}, timeout=15)
+        result_response.raise_for_status()
+        result = result_response.json()
         if result.get("status") == "succeeded":
             pages_out = []
             for page in result["analyzeResult"]["pages"]:
@@ -1401,7 +1405,14 @@ def _get_pages_with_info(pdf_bytes: bytes, filename: str = "") -> Tuple[List[Lis
 
     info["method"] = "Azure OCR"
     print(f"DEBUG [{filename}]: Sending to Azure OCR...")
-    ocr_pages = _extract_text_with_azure_ocr(pdf_bytes)
+    try:
+        ocr_pages = _extract_text_with_azure_ocr(pdf_bytes)
+        if not any(ocr_pages):
+            raise RuntimeError("OCR returned no readable text")
+    except (requests.RequestException, ValueError, RuntimeError, TimeoutError, KeyError) as exc:
+        raise NunhemsInvoiceError(
+            f"OCR could not read {filename}. Check that the PDF is legible and try again."
+        ) from exc
     info["page_count"] = len(ocr_pages)
     total_lines = sum(len(p) for p in ocr_pages)
     print(f"DEBUG [{filename}]: Azure OCR returned {len(ocr_pages)} pages, {total_lines} total lines.")
@@ -1482,35 +1493,37 @@ def _parse_quality_cert_page(lines: List[str]) -> Dict[str, Dict]:
     if not lot_no:
         return {}
 
+    return {lot_no: _parse_quality_fields(lines)}
+
+
+def _parse_quality_fields(lines: List[str]) -> Dict:
     data: Dict = {}
+    text = "\n".join(lines)
+    for label, fields in (("Normal seedlings", ("GrowerGerm",)), ("Pure seeds?", ("Purity", "Inert"))):
+        match = re.search(rf"\b{label}\b", text, re.IGNORECASE)
+        if not match:
+            continue
+        following = "\n".join(text[match.end():].splitlines()[:7])
+        table = re.split(r"\b(?:Remarks|Kind of inert matter|Germination|Physical Purity|Seed Count)\b",
+                         following, maxsplit=1, flags=re.IGNORECASE)[0]
+        values = re.findall(r"(?<![\d.,])(\d{1,3}(?:[.,]\d+)?)\s*%", table)
+        if not values and label == "Pure seeds?":
+            values = re.findall(r"(?<![\d.,])(\d{1,3}[.,]\d+)", table)
+        for field, value in zip(fields, values):
+            number = float(value.replace(",", "."))
+            if 0 <= number <= 100:
+                data[field] = int(number) if number.is_integer() else number
+    if data.get("Purity") == 100:
+        data.update(Purity=99.99, Inert=0.01)
+    elif "Purity" in data:
+        data.setdefault("Inert", 0.0)
 
-    for i, line in enumerate(lines):
-        if "Normal seedlings" in line:
-            for j in range(i + 1, min(i + 5, len(lines))):
-                if m := re.search(r"(\d+)\s*%", lines[j]):
-                    data["GrowerGerm"] = int(m.group(1))
-                    break
-            break
-
-    for i, line in enumerate(lines):
-        if re.match(r"^Pure\s+seeds?\s*$", line, re.IGNORECASE):
-            for j in range(i + 1, min(i + 5, len(lines))):
-                floats = re.findall(r"(\d+[,.]?\d*)\s*%", lines[j])
-                if not floats:
-                    floats = re.findall(r"(\d+[,.]?\d+)", lines[j])
-                if floats:
-                    try:
-                        pure  = to_float(floats[0])
-                        inert = to_float(floats[1]) if len(floats) > 1 else 0.0
-                        if pure == 100.0:
-                            pure = 99.99
-                            inert = 0.01
-                        data["Purity"] = pure
-                        data["Inert"]  = inert
-                    except (ValueError, IndexError):
-                        pass
-                    break
-            break
+    if "GrowerGerm" not in data and (table := re.search(
+        r"^Germination\s*\n(.*?)(?=^Remarks\b|^Physical Purity\b)", text, re.I | re.M | re.S
+    )):
+        values = [int(value) for value in re.findall(r"(?<![\d.,])(\d{1,3})\s*%", table[1])]
+        if len(values) == 3 and sum(values) == 100:
+            data["GrowerGerm"] = values[0]
 
     for line in lines:
         if m := re.search(r"([\d.,]+)\s*seeds?/kg", line, re.IGNORECASE):
@@ -1519,27 +1532,16 @@ def _parse_quality_cert_page(lines: List[str]) -> Dict[str, Dict]:
                 data["SeedCount"] = sc
             break
 
-    # Look for Date mapping properly (handling Azure OCR line splits & double spaces)
-    for i, line in enumerate(lines):
-        if re.match(r"^Date\s*:", line, re.IGNORECASE):
-            val = _read_label_value(lines, i, "Date")
-            if val:
-                clean_val = re.sub(r"\s+", " ", val.strip())
-                if m := re.search(r"([A-Za-z]+)\s+(\d{1,2}),\s*(\d{4})", clean_val):
-                    month_str, day_str, year_str = m.groups()
-                    try:
-                        dt = datetime.strptime(f"{month_str} {day_str}, {year_str}", "%B %d, %Y")
-                        data["GrowerGermDate"] = dt.strftime("%m/%d/%Y")
-                    except ValueError:
-                        try:
-                            # Fallback for abbreviated months
-                            dt = datetime.strptime(f"{month_str} {day_str}, {year_str}", "%b %d, %Y")
-                            data["GrowerGermDate"] = dt.strftime("%m/%d/%Y")
-                        except ValueError:
-                            pass
+    if match := re.search(r"\bDate\s*:\s*(\w+)\s+(\d{1,2}),\s*(\d{4})", text, re.IGNORECASE):
+        month, day, year = match.groups()
+        for month_format in ("%B", "%b"):
+            try:
+                date = datetime.strptime(f"{month} {day} {year}", f"{month_format} %d %Y")
+            except ValueError:
+                continue
+            data["GrowerGermDate"] = date.strftime("%m/%d/%Y")
             break
-
-    return {lot_no: data}
+    return data
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1820,6 +1822,135 @@ def _parse_customs_invoice_pages(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# NEW INVOICE AND PICKING LIST FORMAT
+# ─────────────────────────────────────────────────────────────────────────────
+
+class NunhemsInvoiceError(ValueError):
+    """The invoice cannot be reconciled into complete lot rows."""
+
+
+_SAP_INVOICE = re.compile(r"^Invoice Number / Date\s+(\d{10})\s*/\s*\d{4}-\d{2}-\d{2}$", re.M)
+_SAP_PICKING = re.compile(r"^Our Delivery Number\*? / Date\s+(\d{10})\s*/", re.M)
+_SAP_ITEM = re.compile(r"^\d{1,6}\n(\d{10})\n", re.M)
+_SAP_BATCH = re.compile(r"^Batch\n([A-Z0-9]{10})$", re.M)
+_SAP_LOT = re.compile(r"^Lot number\n(\d{7,11})$", re.M)
+_SAP_CERT_REF = re.compile(r"^Lot\s*/\s*Batch number\s*:?\s*([A-Z0-9]{10})\s*/\s*(\d{6,11})\b", re.M | re.I)
+_US_INTEGER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+_US_NUMBER = rf"{_US_INTEGER}(?:\.\d+)?"
+_USD_AMOUNT = rf"{_US_INTEGER}\.\d{{2}}"
+_SAP_PRICE = re.compile(
+    rf"(?P<description>.+?)\n(?P<packages>{_US_NUMBER}) PC\n(?P<quantity>{_US_NUMBER}) THS\n"
+    rf"{_US_NUMBER} KG\n{_US_NUMBER} KG\n{_US_NUMBER} USD / {_US_NUMBER} THS\n(?P<amount>{_USD_AMOUNT})$",
+    re.M | re.S,
+)
+
+
+def _sap_item_blocks(text):
+    starts = list(_SAP_ITEM.finditer(text))
+    for index, start in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(text)
+        yield start[1], text[start.end():end]
+
+
+def _sap_picking_references(documents):
+    references = defaultdict(set)
+    for _, pages, _ in documents:
+        by_delivery = defaultdict(list)
+        for lines in pages:
+            text = "\n".join(lines)
+            if "Picking List" in lines and (delivery := _SAP_PICKING.search(text)):
+                by_delivery[delivery[1]].append(text)
+        for delivery, pages in by_delivery.items():
+            for material, item in _sap_item_blocks("\n".join(pages)):
+                batches = list(_SAP_BATCH.finditer(item))
+                for index, batch in enumerate(batches):
+                    end = batches[index + 1].start() if index + 1 < len(batches) else len(item)
+                    details = item[batch.end():end]
+                    lot = _SAP_LOT.search(details)
+                    phyto = re.search(r"^Phyto number\n(\d{6,11})$", details, re.M)
+                    if lot and phyto:
+                        references[delivery, material, lot[1], batch[1]].add(phyto[1])
+    return references
+
+
+def _parse_sap_invoice(invoice_no, pages, picking_refs, certificates, germ_map, pkg_desc_list):
+    text = "\n".join(pages)
+    order = re.search(r"^Your Order Number / Date\s+(?:PO-)?(\d{5})\s*/", text, re.M)
+    if not order:
+        raise NunhemsInvoiceError(f"Invoice {invoice_no} is missing a valid customer PO number.")
+    delivery = re.search(r"^Delivery Number\n(\d{10})$", text, re.M)
+    delivery_no = delivery[1] if delivery else None
+    subtotal = re.search(rf"^Total Excl\. Tax\s+({_USD_AMOUNT}) USD$", text, re.M)
+    if not subtotal:
+        raise NunhemsInvoiceError(f"Invoice {invoice_no} is missing its USD subtotal. Check that all pages were uploaded.")
+
+    items = []
+    extracted_total = Decimal(0)
+    for material, block in _sap_item_blocks(text[:subtotal.start()]):
+        price = _SAP_PRICE.match(block)
+        lots = _SAP_LOT.findall(block)
+        batches = _SAP_BATCH.findall(block)
+        if not price or len(lots) != 1 or len(batches) != 1:
+            raise NunhemsInvoiceError(f"Invoice {invoice_no}, material {material}, needs manual review of its price or lot details.")
+        lot, batch = lots[0], batches[0]
+        quantity = Decimal(price["quantity"].replace(",", ""))
+        description = " ".join(price["description"].split())
+        package = re.search(r"\b(\d+(?:[.,]\d{3})*)\s+SDS\b", description)
+        package_seeds = int(re.sub(r"[.,]", "", package[1])) if package else None
+        if quantity <= 0 or (
+            package_seeds and Decimal(price["packages"].replace(",", "")) * package_seeds != quantity * 1000
+        ):
+            raise NunhemsInvoiceError(f"Invoice {invoice_no}, material {material}, has inconsistent quantities.")
+
+        # The printed subtotal includes line discounts. The optional early-payment discount follows it.
+        discounts = re.findall(rf"^[^\n]*\bDiscount\n[\d.,]+\s*%\n(-{_USD_AMOUNT})$", block, re.M)
+        amount = Decimal(price["amount"].replace(",", "")) + sum(
+            Decimal(discount.replace(",", "")) for discount in discounts
+        )
+        extracted_total += amount
+
+        origin = re.search(r"^Country of Origin\n([A-Za-z ]+)$", block, re.M)
+        treatment = re.search(r"^Seed Treatment\n[A-Z0-9]+ - (.+)$", block, re.M)
+        seed_form = re.search(r"^Seed form\n[A-Z0-9]+ - (.+)$", block, re.M)
+        seed_count = re.search(r"^Seed count / KG\n(\d+(?:\.\d{3})*)$", block, re.M)
+        seed_size = re.search(r"\b(\d+[.,]\d+\s*-\s*\d+[.,]\d+)\s+\w+\(ES?\) OF\b", description)
+
+        phyto_numbers = picking_refs.get((delivery_no, material, lot, batch), set())
+        cert_ids = {lot} | phyto_numbers if len(phyto_numbers) == 1 else {lot}
+        matches = [data for ref in cert_ids for data in certificates.get((batch, ref), [])]
+        # Require the full lot number when OCR reads the batch's initial I as a 1.
+        if not matches and batch.startswith("I") and len(lot) == 11:
+            matches = certificates.get(("1" + batch[1:], lot), [])
+        quality = matches[0] if matches and all(data == matches[0] for data in matches) else {}
+        items.append({
+            "VendorInvoiceNo": invoice_no,
+            "PurchaseOrder": f"PO-{order[1]}",
+            "VendorItemNumber": material,
+            "VendorItemDescription": description,
+            "VendorLotNo": lot,
+            "VendorBatchNo": batch,
+            "OriginCountry": convert_to_alpha2(origin[1]) if origin else "",
+            "VendorTreatment": ("Untreated" if treatment[1].upper() == "UNTREATED" else "Treated") if treatment else "",
+            "TotalQuantity": float(quantity),
+            "TotalPrice": float(amount),
+            "USD_Actual_Cost_$": f"{amount / quantity:.4f}",
+            "PackageDescription": f"{package_seeds:,} SEEDS" if package_seeds else
+                                  find_best_nunhems_package_description(description, pkg_desc_list),
+            "SeedCount": int(seed_count[1].replace(".", "")) if seed_count else quality.get("SeedCount"),
+            "SeedForm": seed_form[1] if seed_form else None,
+            "SeedSize": seed_size[1].replace(",", ".") if seed_size else None,
+            **{key: quality.get(key) for key in ("GrowerGerm", "GrowerGermDate", "Purity", "Inert")},
+            **germ_map.get(lot, {}),
+        })
+
+    if not items or extracted_total != Decimal(subtotal[1].replace(",", "")):
+        raise NunhemsInvoiceError(
+            f"Invoice {invoice_no} line amounts do not match the USD subtotal. Check that all pages were uploaded."
+        )
+    return items
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # PUBLIC INTERFACE
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1829,6 +1960,8 @@ def extract_nunhems_data_from_bytes(
 ) -> Dict[str, List[Dict]]:
     if not pdf_files:
         return {}
+    if len({filename for filename, _ in pdf_files}) != len(pdf_files):
+        raise NunhemsInvoiceError("Rename the PDFs so each has a distinct filename, then upload them again.")
 
     print(f"\n{'='*60}")
     print(f"DEBUG: extract_nunhems_data_from_bytes called with {len(pdf_files)} file(s):")
@@ -1838,14 +1971,17 @@ def extract_nunhems_data_from_bytes(
     quality_map: Dict[str, Dict] = {}
     germ_map:    Dict[str, Dict] = {}
     packing_map: Dict[str, Dict] = {}
+    sap_certificates = defaultdict(list)
+    documents = [(filename, *_get_pages_with_info(pdf_bytes, filename)) for filename, pdf_bytes in pdf_files]
 
-    for filename, pdf_bytes in pdf_files:
-        pages, _ = _get_pages_with_info(pdf_bytes, filename)
+    for _, pages, _ in documents:
         for pg_num, page_lines in enumerate(pages, 1):
             ptype = _classify_page_debug(page_lines, pg_num)
             if ptype == "quality_cert":
                 result = _parse_quality_cert_page(page_lines)
                 quality_map.update(result)
+                if ref := _SAP_CERT_REF.search("\n".join(page_lines)):
+                    sap_certificates[ref[1].upper(), ref[2]].append(_parse_quality_fields(page_lines))
             elif ptype == "germ_letter":
                 result = _parse_germ_letter_page(page_lines)
                 germ_map.update(result)
@@ -1862,8 +1998,7 @@ def extract_nunhems_data_from_bytes(
     global_invoice_no: Optional[str] = None
     global_po_no:      Optional[str] = None
 
-    for filename, pdf_bytes in pdf_files:
-        pages, _ = _get_pages_with_info(pdf_bytes, filename)
+    for _, pages, _ in documents:
         page_types = [_classify_page(p) for p in pages]
         if "standard_invoice" in page_types:
             flat = [l for p in pages for l in p]
@@ -1874,11 +2009,30 @@ def extract_nunhems_data_from_bytes(
             break
 
     # ── Step 3: Extract items from customs invoice pages ─────────────────────
-    print(f"\nDEBUG: === Step 3: Extracting from customs invoice pages ===")
+    print(f"\nDEBUG: === Step 3: Extracting invoice items ===")
     grouped_results: Dict[str, List[Dict]] = {}
+    picking_refs = _sap_picking_references(documents)
+    seen_sap_invoices = set()
 
-    for filename, pdf_bytes in pdf_files:
-        pages, info = _get_pages_with_info(pdf_bytes, filename)
+    for filename, pages, info in documents:
+        sap_pages = defaultdict(list)
+        for page_lines in pages:
+            text = "\n".join(page_lines)
+            if ("Invoice" in page_lines or "Invoice (Copy)" in page_lines) and (invoice := _SAP_INVOICE.search(text)):
+                sap_pages[invoice[1]].append(text)
+        if sap_pages:
+            for invoice_no, invoice_pages in sap_pages.items():
+                if invoice_no in seen_sap_invoices:
+                    raise NunhemsInvoiceError(f"Invoice {invoice_no} appears in more than one PDF. Upload one copy.")
+                seen_sap_invoices.add(invoice_no)
+                items = _parse_sap_invoice(
+                    invoice_no, invoice_pages, picking_refs, sap_certificates, germ_map, pkg_desc_list,
+                )
+                group = filename if len(sap_pages) == 1 else f"{filename} ({invoice_no})"
+                grouped_results[group] = items
+            log_processing_event(vendor="Nunhems", filename=filename, extraction_info=info,
+                                 po_number=items[0]["PurchaseOrder"] if len(sap_pages) == 1 else None)
+            continue
 
         customs_lines: List[str] = []
         for pg_num, page_lines in enumerate(pages, 1):

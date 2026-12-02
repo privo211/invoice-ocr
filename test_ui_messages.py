@@ -16,7 +16,7 @@ def offline_ui_app(app_module, monkeypatch):
         raise AssertionError("UI response tests must not make network requests")
 
     monkeypatch.setattr(requests.sessions.Session, "request", block_network)
-    monkeypatch.setattr(app_module, "token_is_valid", lambda token: True)
+    monkeypatch.setattr(app_module, "token_is_valid", lambda token, **kwargs: True)
     return app_module
 
 

@@ -263,7 +263,7 @@ def test_upload_populates_certificate_fields_on_all_five_review_rows(app_module,
     monkeypatch.setattr(seminis, 'log_processing_event', lambda **kwargs: None)
     monkeypatch.setattr(app_module, 'extract_seminis_data_from_bytes', seminis.extract_seminis_data_from_bytes)
     monkeypatch.setattr(app_module, 'prefill_tracking_numbers', lambda *args: None)
-    monkeypatch.setattr(app_module, 'token_is_valid', lambda token: True)
+    monkeypatch.setattr(app_module, 'token_is_valid', lambda token, **kwargs: True)
     monkeypatch.setattr(app_module, 'load_package_descriptions', lambda token: ['15,000 SEEDS'])
     monkeypatch.setattr(app_module, 'load_treatments', lambda *args: [])
     monkeypatch.setattr(app_module, 'get_po_items', lambda *args: [])

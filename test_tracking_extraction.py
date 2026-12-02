@@ -228,6 +228,7 @@ def test_nunhems_shipping_suffix_matches_the_invoice_base_lot():
 
 @pytest.mark.parametrize("contradiction", [
     "PO #: 99999",
+    "Your Order Number / Date: 99999 / 2026-09-25",
     "Invoice Number: 916999999",
 ])
 def test_lot_match_cannot_override_a_contradicting_reference(contradiction):
