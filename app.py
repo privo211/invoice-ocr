@@ -328,7 +328,10 @@ def token_is_valid(access_token: str, *, environment="Production") -> bool:
     except requests.exceptions.RequestException:
         return False
 
-def find_best_bc_item_match(vendor_desc: str, bc_options: list[dict], vendor: str = None) -> str | None:
+def find_best_bc_item_match(
+    vendor_desc: str, bc_options: list[dict], vendor: str = None, *,
+    variety: str | None = None, vendor_treatment: str = "",
+) -> str | None:
     """
     Finds the best BC Item Number using a hybrid approach with strict validation:
     1. Fuzzy String Similarity (Base Score 0-100)
@@ -343,6 +346,24 @@ def find_best_bc_item_match(vendor_desc: str, bc_options: list[dict], vendor: st
     # Normalization helper: Lowercase and space-separated punctuation
     def normalize(text):
         return re.sub(r'[^\w\s]', ' ', text.lower())
+
+    if vendor == "nunhems" and variety:
+        variety_words = " ".join(normalize(variety).split())
+        treatment = vendor_treatment.lower()
+        choices = set()
+        for option in bc_options:
+            description = " ".join(normalize(option.get("Description") or "").split())
+            if not option.get("No") or f" {variety_words} " not in f" {description} ":
+                continue
+            words = set(re.sub(r"\bnot treated\b", "untreated", description).split())
+            conflicts = (
+                treatment == "treated" and "untreated" in words
+                or treatment == "untreated" and "treated" in words
+            )
+            if conflicts:
+                continue
+            choices.add(option["No"])
+        return next(iter(choices)) if len(choices) == 1 else None
 
     # Helper: Normalize to set of tokens
     def get_tokens(text):
@@ -1011,7 +1032,10 @@ def index():
             for item in all_items_flat:
                 item["BCOptions"] = po_items_by_order.get(item.get("PurchaseOrder"), [])
                 vendor_desc = item.get("VendorItemDescription", "")
-                item["SuggestedBCItemNo"] = find_best_bc_item_match(vendor_desc, item["BCOptions"], vendor=vendor)
+                item["SuggestedBCItemNo"] = find_best_bc_item_match(
+                    vendor_desc, item["BCOptions"], vendor=vendor,
+                    variety=item.get("VendorVariety"), vendor_treatment=item.get("VendorTreatment") or "",
+                )
             
             # 6. Render the template
             return render_template(
@@ -1646,9 +1670,10 @@ def create_lot():
     germ_date_iso = normalize_lot_date(raw_date)
     grower_germ_date_iso = normalize_lot_date(raw_grower_date)
     if raw_date and not germ_date_iso:
+        date_label = "Germ Date" if vendor.lower() == "nunhems" else "Current Germ Date"
         return jsonify({
             "status": "error",
-            "message": "Current Germ Date must be MM/DD/YYYY, MM/DD/YY, or YYYY-MM-DD."
+            "message": f"{date_label} must be MM/DD/YYYY, MM/DD/YY, or YYYY-MM-DD."
         }), 400
     if raw_grower_date and not grower_germ_date_iso:
         return jsonify({

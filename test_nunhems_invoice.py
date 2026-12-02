@@ -24,12 +24,12 @@ def _pdf(*pages):
 _HEADER = "Invoice (Copy)\nInvoice Number / Date\n7212345678 / 2026-12-01\n"
 _FIRST_PAGE = _HEADER + (
     "Your Order Number / Date\n91409 / 2026-09-25\nDelivery Number\n7101234567\n"
-    "10\n4023456789\nONION SAMPLE PELLETED\nPAIL(S) OF 500.000\nSDS\n"
+    "10\n4023456789\nONION SAMPLE PELLETED NOT SIZED\nPAIL(S) OF 500.000\nSDS\n"
     "1.000 PC\n500.000 THS\n15.379 KG\n16.499 KG\n5.69 USD / 1 THS\n2,845.00\n"
     "Segment Discount\n22.00 %\n-625.90\n"
 )
 _SECOND_PAGE = _HEADER + (
-    "EOB Discount\n5.00 %\n-142.25\nSeed form\nF - PELLETED\n"
+    "EOB Discount\n5.00 %\n-142.25\nCrop\nOnion\nSeed form\nF - PELLETED\n"
     "Seed Treatment\nD007 - FARMORE\nBatch\n0000001234\n1.000 PC\n"
     "Lot number\n4011234\nSeed count / KG\n32.512\nTotal Excl. Tax\n2,076.85 USD\n"
     "Early Payment Discount 62.31 USD for Invoice paid\n"
@@ -101,11 +101,14 @@ def test_nunhems_sap_invoice_reconciles_and_matches_certificate_by_picking_deliv
     assert ocr_calls == [("submit", cert), ("poll", operation), ("poll", operation)]
     assert (item["VendorInvoiceNo"], item["PurchaseOrder"]) == ("7212345678", "PO-91409")
     assert (item["VendorLotNo"], item["VendorBatchNo"]) == ("4011234", "0000001234")
+    assert item["VendorVariety"] == "SAMPLE"
     assert item["TotalQuantity"] == 500
     assert Decimal(str(item["TotalPrice"])) == Decimal("2076.85")
     assert item["USD_Actual_Cost_$"] == "4.1537"
     assert item["PackageDescription"] == "500,000 SEEDS"
     assert item["SeedCount"] == 32512
+    assert item["SeedSize"] is None
+    assert item.get("GermDate") is None
     assert item["OriginCountry"] == ""
     assert "SHIPMENT NOTE" not in item["VendorItemDescription"]
     quality = tuple(item[field] for field in ("GrowerGerm", "GrowerGermDate", "Purity", "Inert"))
@@ -123,6 +126,37 @@ def test_nunhems_sap_invoice_stops_on_incomplete_or_unreconciled_rows(second_pag
     pages = [_FIRST_PAGE, second_page] if second_page is not None else [_FIRST_PAGE]
     with pytest.raises(nunhems.NunhemsInvoiceError, match=message):
         nunhems.extract_nunhems_data_from_bytes([("invoice.pdf", _pdf(*pages))], [])
+
+
+def test_nunhems_keeps_explicit_seed_size_separate_from_variety():
+    first_page = _FIRST_PAGE.replace(
+        "ONION SAMPLE PELLETED NOT SIZED\nPAIL(S) OF",
+        "LETTUCE SAMPLE GOLD PRIMED AND PELLETED UNTREATED\n3,00-3,50 BOX(ES) OF",
+    )
+    second_page = _SECOND_PAGE.replace("Onion", "Lettuce").replace("F - PELLETED", "R - PRIMED AND PELLETED")
+    item, = nunhems.extract_nunhems_data_from_bytes([("invoice.pdf", _pdf(first_page, second_page))], [])["invoice.pdf"]
+
+    assert item["VendorVariety"] == "SAMPLE GOLD"
+    assert item["SeedSize"] == "3.00-3.50"
+
+
+def test_nunhems_item_suggestion_requires_one_compatible_po_item_with_the_variety(app_module):
+    match_item = app_module.find_best_bc_item_match
+    description = (
+        "ONION HYBRID OLOROSO FILM COATED METALAXYL-M APRON XL-LS "
+        "FLUDIOXONIL MAXIM 4FS AZOXYSTROBIN DYNASTY NOT SIZED POUCH(ES) OF 100.000 SDS"
+    )
+    candidates = [
+        {"No": "FILM-1", "Description": "OLOROSO ONION"},
+        {"No": "UNT-1", "Description": "OLOROSO UNTREATED"},
+        {"No": "OTHER-1", "Description": "OLOROSONE FILM COATED"},
+    ]
+    attributes = {"vendor": "nunhems", "variety": "OLOROSO", "vendor_treatment": "Treated"}
+
+    assert match_item(description, candidates, **attributes) == "FILM-1"
+    assert match_item(description, candidates[1:], **attributes) is None
+    candidates.append({"No": "FILM-2", "Description": "OLOROSO FILM COATED"})
+    assert match_item(description, candidates, **attributes) is None
 
 
 def test_nunhems_keeps_invoice_numbers_separate_and_rejects_duplicate_uploads():
@@ -188,9 +222,9 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
         elif "/FilteredItems" in url:
             rows = [{"No": "MANUAL-SANDBOX-ITEM", "Description": "Sandbox item"}]
         elif "/PurchaseOrderQuery" in url:
-            rows = [] if "PO-91500" in url else [{"ItemNumber": "FIRST-ITEM", "ItemDescription": "ONION SAMPLE"}]
+            rows = [] if "PO-91500" in url else [{"ItemNumber": "FIRST-ITEM", "ItemDescription": "SAMPLE"}]
         elif "/ArchivePurchaseOrderQuery" in url:
-            rows = [{"ItemNumber": "SECOND-ITEM", "ItemDescription": "ONION SAMPLE"}]
+            rows = [{"ItemNumber": "SECOND-ITEM", "ItemDescription": "SAMPLE"}]
         else:
             pytest.fail(f"Unexpected lookup URL {url}")
         return _Response(200, {"value": rows})
@@ -211,13 +245,15 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
 
     assert response.status_code == 200
     html = response.get_data(as_text=True)
-    assert html.count('value="FIRST-ITEM"') == 1
-    assert html.count('value="SECOND-ITEM"') == 1
+    assert html.count('value="FIRST-ITEM" selected') == 1
+    assert html.count('value="SECOND-ITEM" selected') == 1
     assert html.count('id="bc-input-0-0"') == 1
     assert html.count('id="bc-input-1-0"') == 1
     assert "<strong>SANDBOX-25C</strong>" in html
     assert 'data-field="VendorBatchNo" contenteditable="true">0000001234' in html
     assert "2,076.85" in html
+    assert ">Germ Date</dt>" in html
+    assert ">Current Germ Date</dt>" not in html
     assert "SANDBOX TREATMENT" in html
     assert "/api/items?vendor=nunhems" in html
     assert "/bc-options?vendor=nunhems&po=" in html
@@ -249,6 +285,10 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
     assert any("/ArchivePurchaseOrderQuery" in url for url in urls)
     assert any(url.endswith("/Lot_Info_Card") for url in urls)
     assert any("/Lot_No_Information_Card_Excel(" in url for url in urls)
+
+    invalid_date = client.post("/create-lot", json={"vendor": "nunhems", "CurrentGermDate": "2026/12/01"})
+    assert invalid_date.status_code == 400
+    assert invalid_date.json["message"].startswith("Germ Date must be")
 
     response = client.post("/", data={
         "vendor": "nunhems", "pdfs": (BytesIO(_pdf(_FIRST_PAGE)), "incomplete.pdf"),

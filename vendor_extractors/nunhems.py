@@ -1911,9 +1911,17 @@ def _parse_sap_invoice(invoice_no, pages, picking_refs, certificates, germ_map, 
 
         origin = re.search(r"^Country of Origin\n([A-Za-z ]+)$", block, re.M)
         treatment = re.search(r"^Seed Treatment\n[A-Z0-9]+ - (.+)$", block, re.M)
+        crop = re.search(r"^Crop\n([^\n]+)$", block, re.M)
         seed_form = re.search(r"^Seed form\n[A-Z0-9]+ - (.+)$", block, re.M)
         seed_count = re.search(r"^Seed count / KG\n(\d+(?:\.\d{3})*)$", block, re.M)
         seed_size = re.search(r"\b(\d+[.,]\d+\s*-\s*\d+[.,]\d+)\s+\w+\(ES?\) OF\b", description)
+        variety = None
+        if crop and seed_form:
+            variety = re.match(
+                rf"^{re.escape(crop[1])}\s+(?:HYBRID\s+)?(?!HYBRID\b)(.+?)\s+{re.escape(seed_form[1])}\b",
+                description,
+                re.IGNORECASE,
+            )
 
         phyto_numbers = picking_refs.get((delivery_no, material, lot, batch), set())
         cert_ids = {lot} | phyto_numbers if len(phyto_numbers) == 1 else {lot}
@@ -1927,6 +1935,7 @@ def _parse_sap_invoice(invoice_no, pages, picking_refs, certificates, germ_map, 
             "PurchaseOrder": f"PO-{order[1]}",
             "VendorItemNumber": material,
             "VendorItemDescription": description,
+            "VendorVariety": variety[1] if variety else None,
             "VendorLotNo": lot,
             "VendorBatchNo": batch,
             "OriginCountry": convert_to_alpha2(origin[1]) if origin else "",
