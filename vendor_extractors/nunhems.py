@@ -1278,7 +1278,7 @@ import time
 import pycountry
 from collections import defaultdict
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from difflib import get_close_matches
 from typing import Dict, List, Optional, Tuple
 from db_logger import log_processing_event
@@ -1873,6 +1873,27 @@ def _sap_picking_references(documents):
     return references
 
 
+def _sap_early_payment_discount(invoice_lines, footer, subtotal):
+    terms = re.findall(r"^Terms of payment\b[ \t]*:?[ \t]*(?:\n[ \t]*)?([^\n]+)$", invoice_lines, re.M | re.I)
+    rates = {
+        Decimal(rate.replace(",", "."))
+        for term in terms
+        for rate in re.findall(r"\b(\d+(?:[.,]\d+)?)\s*%\s+discount\b", term, re.I)
+    }
+    if len(rates) != 1:
+        return None
+    rate, = rates
+    if not 0 < rate < 100:
+        return None
+
+    printed = re.search(rf"^Early Payment Discount\s+({_USD_AMOUNT})\s+USD\b", footer, re.M | re.I)
+    if printed:
+        calculated = (subtotal * rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if calculated != Decimal(printed[1].replace(",", "")):
+            return None
+    return format(rate.normalize(), "f")
+
+
 def _parse_sap_invoice(invoice_no, pages, picking_refs, certificates, germ_map, pkg_desc_list):
     text = "\n".join(pages)
     order = re.search(r"^Your Order Number / Date\s+(?:PO-)?(\d{5})\s*/", text, re.M)
@@ -1883,10 +1904,13 @@ def _parse_sap_invoice(invoice_no, pages, picking_refs, certificates, germ_map, 
     subtotal = re.search(rf"^Total Excl\. Tax\s+({_USD_AMOUNT}) USD$", text, re.M)
     if not subtotal:
         raise NunhemsInvoiceError(f"Invoice {invoice_no} is missing its USD subtotal. Check that all pages were uploaded.")
+    invoice_lines = text[:subtotal.start()]
+    printed_subtotal = Decimal(subtotal[1].replace(",", ""))
+    payment_discount = _sap_early_payment_discount(invoice_lines, text[subtotal.end():], printed_subtotal)
 
     items = []
     extracted_total = Decimal(0)
-    for material, block in _sap_item_blocks(text[:subtotal.start()]):
+    for material, block in _sap_item_blocks(invoice_lines):
         price = _SAP_PRICE.match(block)
         lots = _SAP_LOT.findall(block)
         batches = _SAP_BATCH.findall(block)
@@ -1943,6 +1967,7 @@ def _parse_sap_invoice(invoice_no, pages, picking_refs, certificates, germ_map, 
             "TotalQuantity": float(quantity),
             "TotalPrice": float(amount),
             "USD_Actual_Cost_$": f"{amount / quantity:.4f}",
+            "EarlyPaymentDiscountPercent": payment_discount,
             "PackageDescription": f"{package_seeds:,} SEEDS" if package_seeds else
                                   find_best_nunhems_package_description(description, pkg_desc_list),
             "SeedCount": int(seed_count[1].replace(".", "")) if seed_count else quality.get("SeedCount"),
@@ -1952,7 +1977,7 @@ def _parse_sap_invoice(invoice_no, pages, picking_refs, certificates, germ_map, 
             **germ_map.get(lot, {}),
         })
 
-    if not items or extracted_total != Decimal(subtotal[1].replace(",", "")):
+    if not items or extracted_total != printed_subtotal:
         raise NunhemsInvoiceError(
             f"Invoice {invoice_no} line amounts do not match the USD subtotal. Check that all pages were uploaded."
         )

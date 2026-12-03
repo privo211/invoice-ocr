@@ -231,8 +231,9 @@
     {% if items %}
       {% for filename, item_list in items.items() %}
         {% set file_idx = loop.index0 %}
+        {% set payment_discount = item_list[0].EarlyPaymentDiscountPercent %}
         <h3>📄 {{ filename }}   -   Vendor Invoice No.: {{ item_list[0].VendorInvoiceNo or 'N/A' }}</h3>
-        <div class="row row-cols-1 row-cols-md-2 g-4">
+        <div class="row row-cols-1 row-cols-md-2 g-4" data-nunhems-invoice>
           {% for item in item_list %}
             {% set item_idx = file_idx ~ '-' ~ loop.index0 %}
             <div class="col">
@@ -368,6 +369,15 @@
                     <div class="field-box" data-field="USD_Actual_Cost_$" contenteditable="true">
                       {{ item["USD_Actual_Cost_$"] or "" }}
                     </div>
+                    {% if payment_discount %}
+                      <div class="form-check mt-2">
+                        <input type="checkbox" class="form-check-input" id="early-payment-{{ item_idx }}"
+                               data-early-payment-discount value="{{ payment_discount }}" checked>
+                        <label class="form-check-label" for="early-payment-{{ item_idx }}">
+                          Apply {{ payment_discount }}% early payment discount to this invoice
+                        </label>
+                      </div>
+                    {% endif %}
                   </dd>
 
                   <div class="analysis-header mt-2">BASF Germ Confirmation:</div>
@@ -528,9 +538,7 @@
     }
 
     /**
-     * Recalculates the USD Actual Cost $ based on the formula:
-     * (Total Price + Total Upcharge - Total Discount) / Total Quantity
-     * and updates the field in the card.
+     * Recalculates unit cost from the reviewed line amount and the selected payment discount.
      */
     function recalculateUSDCost(cardEl) {
       const price = getNumericFieldValue(cardEl, 'TotalPrice');
@@ -542,8 +550,9 @@
       if (!costField) return; // Exit if the cost field isn't on the card
 
       if (quantity > 0) {
-        // Apply the formula
-        const cost = (price + upcharge - discount) / quantity;
+        const paymentDiscount = cardEl.querySelector('[data-early-payment-discount]');
+        const paymentFactor = paymentDiscount?.checked ? 1 - Number(paymentDiscount.value) / 100 : 1;
+        const cost = (price + upcharge - discount) * paymentFactor / quantity;
         costField.textContent = cost.toFixed(4); // Match 4-decimal precision
       } else {
         costField.textContent = ''; // Clear if quantity is 0 or invalid
@@ -551,6 +560,20 @@
     }
 
     window.addEventListener('DOMContentLoaded', () => {
+      document.querySelectorAll('[data-nunhems-invoice]').forEach(invoice => {
+        const controls = invoice.querySelectorAll('[data-early-payment-discount]');
+        if (!controls.length) return;
+
+        const cards = invoice.querySelectorAll('.card');
+        const setPaymentDiscount = checked => {
+          controls.forEach(input => { input.checked = checked; });
+          cards.forEach(recalculateUSDCost);
+        };
+        controls.forEach(input => {
+          input.addEventListener('change', () => setPaymentDiscount(input.checked));
+        });
+        setPaymentDiscount(controls[0].checked);
+      });
 
       // --- AUTOCALCULATE USD ACTUAL COST ---
       // Listen for changes on all fields that affect the cost calculation

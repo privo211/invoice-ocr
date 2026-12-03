@@ -35,6 +35,7 @@ _SECOND_PAGE = _HEADER + (
     "Early Payment Discount 62.31 USD for Invoice paid\n"
     "SHIPMENT NOTE 800MS\n"
 )
+_IMMEDIATE_TERMS = "Terms of payment\nImmediately (at invoice date) 3% discount"
 _PICKING = (
     "Picking List\nOur Delivery Number* / Date\n7101234567 / 30.11.2026\n"
     "10\n4023456789\nONION SAMPLE PELLETED\nBatch\n0000001234\n1.000 PC\n"
@@ -126,6 +127,27 @@ def test_nunhems_sap_invoice_stops_on_incomplete_or_unreconciled_rows(second_pag
     pages = [_FIRST_PAGE, second_page] if second_page is not None else [_FIRST_PAGE]
     with pytest.raises(nunhems.NunhemsInvoiceError, match=message):
         nunhems.extract_nunhems_data_from_bytes([("invoice.pdf", _pdf(*pages))], [])
+
+
+@pytest.mark.parametrize(("terms", "footer_amount", "expected_rate"), [
+    (_IMMEDIATE_TERMS, "62.31", "3"),
+    ("Terms of payment: Immediately (at invoice date) 3,0% discount", None, "3"),
+    ("Terms of payment\nNet 30", None, None),
+    ("", "62.31", None),
+    (_IMMEDIATE_TERMS, "61.00", None),
+    ("Terms of payment\n3% discount if prepaid, 2% discount within 10 days", None, None),
+])
+def test_nunhems_extracts_payment_discount_terms_separately_from_line_costs(terms, footer_amount, expected_rate):
+    first_page = _FIRST_PAGE.replace("10\n4023456789", f"{terms}\n10\n4023456789")
+    printed_discount = "Early Payment Discount 62.31 USD for Invoice paid\n"
+    footer = f"Early Payment Discount {footer_amount} USD for Invoice paid\n" if footer_amount else ""
+    second_page = _SECOND_PAGE.replace(printed_discount, footer)
+    results = nunhems.extract_nunhems_data_from_bytes([("invoice.pdf", _pdf(first_page, second_page))], [])
+
+    item, = results["invoice.pdf"]
+    assert item["EarlyPaymentDiscountPercent"] == expected_rate
+    assert item["TotalPrice"] == 2076.85
+    assert item["USD_Actual_Cost_$"] == "4.1537"
 
 
 def test_nunhems_keeps_explicit_seed_size_separate_from_variety():
@@ -238,8 +260,9 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
     assert not urls
     other_first = _FIRST_PAGE.replace("91409", "91500").replace("7212345678", "7212345679")
     other_second = _SECOND_PAGE.replace("4011234", "4011235").replace("7212345678", "7212345679")
+    first_with_terms = _FIRST_PAGE.replace("10\n4023456789", f"{_IMMEDIATE_TERMS}\n10\n4023456789")
     response = client.post("/", data={"vendor": "nunhems", "pdfs": [
-        (BytesIO(_pdf(_FIRST_PAGE, _SECOND_PAGE)), "invoice.pdf"),
+        (BytesIO(_pdf(first_with_terms, _SECOND_PAGE)), "invoice.pdf"),
         (BytesIO(_pdf(other_first, other_second)), "other.pdf"),
     ]})
 
@@ -252,6 +275,11 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
     assert "<strong>SANDBOX-25C</strong>" in html
     assert 'data-field="VendorBatchNo" contenteditable="true">0000001234' in html
     assert "2,076.85" in html
+    assert html.count('id="early-payment-') == 1
+    cost_field = html.split('data-field="USD_Actual_Cost_$"', 1)[1].split("</dd>", 1)[0]
+    assert 'id="early-payment-0-0"' in cost_field
+    assert 'data-early-payment-discount value="3" checked>' in cost_field
+    assert "Apply 3% early payment discount to this invoice" in cost_field
     assert ">Germ Date</dt>" in html
     assert ">Current Germ Date</dt>" not in html
     assert "SANDBOX TREATMENT" in html
