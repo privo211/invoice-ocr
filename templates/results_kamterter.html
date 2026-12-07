@@ -228,7 +228,7 @@
                      data-vendor-name="{{ lines[0].BuyFromVendorName }}"
                      {% if bc_target == 'kamterter_us' %}data-upload-token="{{ lines[0].UploadToken }}"{% endif %}
                      data-filename="{{ filename }}"{% if bc_target == 'kamterter_us' and not lines[0].UploadToken %} disabled{% endif %}>
-               Create Invoice in Business Central{% if bc_target != 'kamterter_us' %} - {{ bc_destination_label }}{% endif %}
+               Create Invoice in Business Central
              </button>
           {% endif %}
         </div>

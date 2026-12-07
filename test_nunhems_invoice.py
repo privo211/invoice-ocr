@@ -286,7 +286,8 @@ def test_nunhems_upload_review_and_lot_creation_use_production(app_module, monke
     assert html.count('value="SECOND-ITEM" selected') == 1
     assert html.count('id="bc-input-0-0"') == 1
     assert html.count('id="bc-input-1-0"') == 1
-    assert "<strong>Production</strong>" in html
+    assert "<title>Nunhems: Extracted Invoice Data (LIVE)</title>" in html
+    assert "Business Central environment" not in html
     assert 'data-field="VendorBatchNo" contenteditable="true">0000001234' in html
     assert 'data-field="SeedSize" contenteditable="true">UNSZ</div>' in html
     assert "2,076.85" in html

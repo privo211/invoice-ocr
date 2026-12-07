@@ -97,8 +97,9 @@ def test_home_keeps_multipart_upload_fields_and_vendor_destinations(offline_ui_a
     client = _authenticated_client(offline_ui_app, monkeypatch)
     response = client.get("/")
     assert response.status_code == 200
+    html = response.get_data(as_text=True)
     parser = UploadParser()
-    parser.feed(response.get_data(as_text=True))
+    parser.feed(html)
     assert parser.form["action"] == "/"
     assert parser.form["method"].lower() == "post"
     assert parser.form["enctype"] == "multipart/form-data"
@@ -108,6 +109,32 @@ def test_home_keeps_multipart_upload_fields_and_vendor_destinations(offline_ui_a
     assert "disabled" not in parser.file_input
     assert parser.vendor_select is not None
     assert parser.vendors == ["sakata", "hm_clause", "seminis", "nunhems", "syngenta", "kamterter", "kamterter_us", "kamterter_shipping"]
+    assert '<option value="nunhems">Nunhems (LIVE)</option>' in html
+    assert '<option value="kamterter_shipping">Kamterter: Shipping Report (SANDBOX)</option>' in html
+
+
+@pytest.mark.parametrize(("vendor", "destination"), [
+    ("sakata", "LIVE"),
+    ("hm_clause", "LIVE"),
+    ("seminis", "LIVE"),
+    ("nunhems", "LIVE"),
+    ("syngenta", "LIVE"),
+    ("kamterter", "Canada LIVE"),
+    ("kamterter_us", "US SANDBOX"),
+    ("kamterter_shipping", "SANDBOX"),
+])
+def test_results_page_title_and_heading_share_the_environment_label(vendor, destination):
+    from scripts.preview_ui import app
+
+    response = app.test_client().get(f"/_preview/results/{vendor}")
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    title = re.search(r"<title>([^<]+)</title>", html)[1]
+    heading = re.search(r'<h1 id="page-title"[^>]*>([^<]+)</h1>', html)[1]
+    assert title == heading
+    assert heading.endswith(f"({destination})")
+    assert "Business Central environment" not in html
+    assert "Create Invoice in Business Central -" not in html
 
 
 def _kamterter_upload(first_weight="8,181.31 M"):

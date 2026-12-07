@@ -1044,7 +1044,6 @@ def index():
                 treatments1=treatments1,
                 treatments2=treatments2,
                 pkg_descs=pkg_descs,
-                bc_environment=bc_environment,
             )
 
         elif vendor == "syngenta":
