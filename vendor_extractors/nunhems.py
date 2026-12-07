@@ -1569,6 +1569,14 @@ def _parse_germ_letter_page(lines: List[str]) -> Dict[str, Dict]:
 # PACKING LIST PARSER
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _normalize_seed_size(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    if re.fullmatch(r"NOT\s+SIZED", value.strip(), re.IGNORECASE):
+        return "UNSZ"
+    return value.replace(",", ".")
+
+
 def _parse_packing_list_page(lines: List[str]) -> Dict[str, Dict]:
     result: Dict[str, Dict] = {}
 
@@ -1786,11 +1794,6 @@ def _parse_customs_invoice_pages(
             g_data = germ_map.get(lot_no, {})
             p_data = packing_map.get(lot_no, {})
 
-            # Format seed size to have decimal dot instead of comma
-            seed_size = p_data.get("SeedSize")
-            if seed_size:
-                seed_size = seed_size.replace(",", ".")
-
             print(f"  -> ITEM CREATED: {description}, qty={total_qty}, price={amount}, cost={usd_cost}")
 
             items.append({
@@ -1810,7 +1813,7 @@ def _parse_customs_invoice_pages(
                 "GermDate":               g_data.get("GermDate"),
                 "SeedCount":              p_data.get("SeedCount"),
                 "SeedForm":               p_data.get("SeedForm"),
-                "SeedSize":               seed_size,
+                "SeedSize":               _normalize_seed_size(p_data.get("SeedSize")),
                 "GrowerGerm":             q_data.get("GrowerGerm"),
                 "GrowerGermDate":         q_data.get("GrowerGermDate"),
                 "Purity":                 q_data.get("Purity"),
@@ -1938,7 +1941,13 @@ def _parse_sap_invoice(invoice_no, pages, picking_refs, certificates, germ_map, 
         crop = re.search(r"^Crop\n([^\n]+)$", block, re.M)
         seed_form = re.search(r"^Seed form\n[A-Z0-9]+ - (.+)$", block, re.M)
         seed_count = re.search(r"^Seed count / KG\n(\d+(?:\.\d{3})*)$", block, re.M)
-        seed_size = re.search(r"\b(\d+[.,]\d+\s*-\s*\d+[.,]\d+)\s+\w+\(ES?\) OF\b", description)
+        size_range = re.search(r"\b(\d+[.,]\d+\s*-\s*\d+[.,]\d+)\s+\w+\(ES?\) OF\b", description)
+        unsized = re.search(r"\bNOT\s+SIZED\b", description, re.IGNORECASE)
+        seed_size = None
+        if size_range:
+            seed_size = size_range[1]
+        elif unsized:
+            seed_size = unsized[0]
         variety = None
         if crop and seed_form:
             variety = re.match(
@@ -1972,7 +1981,7 @@ def _parse_sap_invoice(invoice_no, pages, picking_refs, certificates, germ_map, 
                                   find_best_nunhems_package_description(description, pkg_desc_list),
             "SeedCount": int(seed_count[1].replace(".", "")) if seed_count else quality.get("SeedCount"),
             "SeedForm": seed_form[1] if seed_form else None,
-            "SeedSize": seed_size[1].replace(",", ".") if seed_size else None,
+            "SeedSize": _normalize_seed_size(seed_size),
             **{key: quality.get(key) for key in ("GrowerGerm", "GrowerGermDate", "Purity", "Inert")},
             **germ_map.get(lot, {}),
         })
@@ -2177,9 +2186,6 @@ def _process_single_nunhems_invoice(
             packing_info = packing_map.get(vendor_lot, {})
             package_desc = find_best_nunhems_package_description(packaging_context_str, pkg_desc_list)
             calculated_cost = unit_price / lot_qty if lot_qty else 0.0
-            seed_size = packing_info.get("SeedSize")
-            if seed_size:
-                seed_size = seed_size.replace(",", ".")
             items.append({
                 "VendorInvoiceNo":        vendor_invoice_no,
                 "PurchaseOrder":          po_number,
@@ -2196,7 +2202,7 @@ def _process_single_nunhems_invoice(
                 "GermDate":               germ_info.get("GermDate"),
                 "SeedCount":              packing_info.get("SeedCount"),
                 "SeedForm":               packing_info.get("SeedForm"),
-                "SeedSize":               seed_size,
+                "SeedSize":               _normalize_seed_size(packing_info.get("SeedSize")),
                 "GrowerGerm":             quality_info.get("GrowerGerm"),
                 "GrowerGermDate":         quality_info.get("GrowerGermDate"),
                 "PackageDescription":     package_desc,

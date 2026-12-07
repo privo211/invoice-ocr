@@ -102,8 +102,8 @@ def get_kamterter_bc_target(target_key: str | None) -> dict[str, str] | None:
     return target
 
 def get_bc_env(vendor: str | None = None) -> str:
-    """Return 'Production' if vendor in ["seminis", "hm_clause", "sakata", "syngenta", "kamterter"], else use default BC_ENV."""
-    if vendor and vendor.strip().lower() in ["seminis", "hm_clause", "sakata", "syngenta", "kamterter"]:
+    """Use Production for live vendors and the configured default for other workflows."""
+    if vendor and vendor.strip().lower() in {"seminis", "hm_clause", "sakata", "syngenta", "kamterter", "nunhems"}:
         return "Production"
     return BC_ENV_DEFAULT
 

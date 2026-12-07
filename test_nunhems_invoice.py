@@ -108,7 +108,7 @@ def test_nunhems_sap_invoice_reconciles_and_matches_certificate_by_picking_deliv
     assert item["USD_Actual_Cost_$"] == "4.1537"
     assert item["PackageDescription"] == "500,000 SEEDS"
     assert item["SeedCount"] == 32512
-    assert item["SeedSize"] is None
+    assert item["SeedSize"] == "UNSZ"
     assert item.get("GermDate") is None
     assert item["OriginCountry"] == ""
     assert "SHIPMENT NOTE" not in item["VendorItemDescription"]
@@ -162,6 +162,17 @@ def test_nunhems_keeps_explicit_seed_size_separate_from_variety():
     assert item["SeedSize"] == "3.00-3.50"
 
 
+def test_nunhems_does_not_infer_seed_size_or_germ_from_a_replacement_lot():
+    invoice = _pdf(_FIRST_PAGE.replace(" NOT SIZED", ""), _SECOND_PAGE)
+    letter = _pdf("Test Date Confirmation\nONION\nSAMPLE\n0000004321 /\n12345678901\n96%\n2/2026")
+    result = nunhems.extract_nunhems_data_from_bytes([("invoice.pdf", invoice), ("germ.pdf", letter)], [])
+
+    item, = result["invoice.pdf"]
+    assert item["SeedSize"] is None
+    assert item.get("Germ") is None
+    assert item.get("GermDate") is None
+
+
 def test_nunhems_item_suggestion_requires_one_compatible_po_item_with_the_variety(app_module):
     match_item = app_module.find_best_bc_item_match
     description = (
@@ -206,8 +217,9 @@ def test_nunhems_legacy_customs_invoice_keeps_existing_header_and_certificate_ma
         "Quality Certificate\nLot/Batch number: 12345678901\nNormal seedlings\n95%\n"
         "Pure seeds\n100,0% 0,0%\nDate: December 1, 2026"
     )
+    packing = _pdf("Packing List\nSeed Size: Not Sized\nLot Number: 12345678901")
     results = nunhems.extract_nunhems_data_from_bytes([
-        ("legacy-invoice.pdf", invoice), ("customs.pdf", customs), ("cert.pdf", certificate),
+        ("legacy-invoice.pdf", invoice), ("customs.pdf", customs), ("cert.pdf", certificate), ("packing.pdf", packing),
     ], [])
 
     item, = results["customs.pdf"]
@@ -215,10 +227,11 @@ def test_nunhems_legacy_customs_invoice_keeps_existing_header_and_certificate_ma
         "916123456", "PO-91409", "12345678901",
     )
     assert (item["GrowerGerm"], item["Purity"], item["Inert"]) == (95, 99.99, 0.01)
+    assert item["SeedSize"] == "UNSZ"
     assert item["TotalPrice"] == 2076.85
 
 
-def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module, monkeypatch):
+def test_nunhems_upload_review_and_lot_creation_use_production(app_module, monkeypatch):
     module_spec = spec_from_file_location("nunhems_test_lookup", Path(__file__).parent / "vendor_extractors/sakata.py")
     lookups = module_from_spec(module_spec)
     module_spec.loader.exec_module(lookups)
@@ -232,17 +245,17 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
     def fake_get(url, **kwargs):
         urls.append(url)
         assert kwargs["headers"]["Authorization"] in {"Bearer test-token", "Bearer refreshed-token"}
-        if "/Production/" in url:
-            return _Response(200, {"value": [{"ItemNumber": "LIVE-ITEM", "No": "LIVE-ITEM"}]})
-        assert f"/SANDBOX-25C/ODataV4/Company('{app_module.BC_COMPANY}')/" in url
+        if "/SANDBOX-25C/" in url:
+            return _Response(200, {"value": [{"ItemNumber": "SANDBOX-ITEM", "No": "SANDBOX-ITEM"}]})
+        assert f"/Production/ODataV4/Company('{app_module.BC_COMPANY}')/" in url
         if "/Items?$top=1" in url:
             rows = [{"No": "FIRST-ITEM"}]
         elif "/Package_Descriptions_List_Excel" in url:
             rows = [{"Package_Description": "500,000 SEEDS"}]
         elif "/Lot_Treatments_Card_" in url:
-            rows = [{"Treatment_Name": "SANDBOX TREATMENT"}]
+            rows = [{"Treatment_Name": "LIVE TREATMENT"}]
         elif "/FilteredItems" in url:
-            rows = [{"No": "MANUAL-SANDBOX-ITEM", "Description": "Sandbox item"}]
+            rows = [{"No": "MANUAL-LIVE-ITEM", "Description": "Production item"}]
         elif "/PurchaseOrderQuery" in url:
             rows = [] if "PO-91500" in url else [{"ItemNumber": "FIRST-ITEM", "ItemDescription": "SAMPLE"}]
         elif "/ArchivePurchaseOrderQuery" in url:
@@ -252,8 +265,9 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
         return _Response(200, {"value": rows})
 
     monkeypatch.setattr(requests, "get", fake_get)
-    assert lookups.get_po_items("PO-91409", "test-token")[0]["No"] == "LIVE-ITEM"
-    assert lookups.load_all_items(access_token="test-token")[0]["No"] == "LIVE-ITEM"
+    sandbox = {"environment": "SANDBOX-25C", "company": app_module.BC_COMPANY}
+    assert lookups.get_po_items("PO-91409", "test-token", **sandbox)[0]["No"] == "SANDBOX-ITEM"
+    assert lookups.load_all_items(access_token="test-token", **sandbox)[0]["No"] == "SANDBOX-ITEM"
     urls.clear()
     client = _authenticated_client(app_module, monkeypatch)
     assert client.get("/").status_code == 200
@@ -272,8 +286,9 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
     assert html.count('value="SECOND-ITEM" selected') == 1
     assert html.count('id="bc-input-0-0"') == 1
     assert html.count('id="bc-input-1-0"') == 1
-    assert "<strong>SANDBOX-25C</strong>" in html
+    assert "<strong>Production</strong>" in html
     assert 'data-field="VendorBatchNo" contenteditable="true">0000001234' in html
+    assert 'data-field="SeedSize" contenteditable="true">UNSZ</div>' in html
     assert "2,076.85" in html
     assert html.count('id="early-payment-') == 1
     cost_field = html.split('data-field="USD_Actual_Cost_$"', 1)[1].split("</dd>", 1)[0]
@@ -282,19 +297,20 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
     assert "Apply 3% early payment discount to this invoice" in cost_field
     assert ">Germ Date</dt>" in html
     assert ">Current Germ Date</dt>" not in html
-    assert "SANDBOX TREATMENT" in html
+    assert "LIVE TREATMENT" in html
     assert "/api/items?vendor=nunhems" in html
     assert "/bc-options?vendor=nunhems&po=" in html
     assert client.get("/bc-options?vendor=nunhems&po=PO-91409").get_json()[0]["No"] == "FIRST-ITEM"
-    assert client.get("/api/items?vendor=nunhems").get_json()[0]["No"] == "MANUAL-SANDBOX-ITEM"
+    assert client.get("/api/items?vendor=nunhems").get_json()[0]["No"] == "MANUAL-LIVE-ITEM"
 
     def fake_post(url, **kwargs):
         urls.append(url)
         assert kwargs["headers"]["Authorization"] == "Bearer refreshed-token"
         assert kwargs["json"]["TMG_Vendor_Lot_No"] == "4011234"
         assert kwargs["json"]["TMG_Vendor_Batch_No"] == "0000001234"
+        assert kwargs["json"]["TMG_Seed_Size"] == "3.00-3.50"
         assert kwargs["json"]["OriginalReceivedQty"] == 500.5
-        return _Response(201, {"Lot_No": "SANDBOX-LOT", "Item_No": "FIRST-ITEM"})
+        return _Response(201, {"Lot_No": "TEST-LOT", "Item_No": "FIRST-ITEM"})
 
     def fake_patch(url, **kwargs):
         urls.append(url)
@@ -306,9 +322,10 @@ def test_nunhems_upload_review_and_lot_creation_use_the_same_sandbox(app_module,
     result = client.post("/create-lot", json={
         "vendor": "nunhems", "BCItemNo": "FIRST-ITEM", "VendorLotNo": "4011234",
         "VendorBatchLot": "0000001234", "GrowerGermDate": "12/01/2026", "TotalQuantity": "500.5",
+        "SeedSize": "3.00-3.50",
     })
-    assert result.get_json() == {"status": "success", "Lot_No": "SANDBOX-LOT"}
-    assert all("/SANDBOX-25C/" in url for url in urls)
+    assert result.get_json() == {"status": "success", "Lot_No": "TEST-LOT"}
+    assert all("/Production/" in url for url in urls)
     assert any("/Items?$top=1" in url for url in urls)
     assert any("/ArchivePurchaseOrderQuery" in url for url in urls)
     assert any(url.endswith("/Lot_Info_Card") for url in urls)
