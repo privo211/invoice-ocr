@@ -323,12 +323,10 @@
                     </div>
                   </dd>
 
-                  {% if item.VendorBatchNo %}
                   <dt class="col-sm-4">Vendor Batch No.</dt>
                   <dd class="col-sm-8">
-                    <div class="field-box" data-field="VendorBatchNo" contenteditable="true">{{ item.VendorBatchNo }}</div>
+                    <div class="field-box" data-field="VendorBatchNo" contenteditable="true">{{ item.VendorBatchNo or '' }}</div>
                   </dd>
-                  {% endif %}
 
                   <dt class="col-sm-4">Country of Origin</dt>
                   <dd class="col-sm-8">
@@ -346,14 +344,14 @@
                   <dt class="col-sm-4">Total Price</dt>
                   <dd class="col-sm-8">
                     <div class="field-box" data-field="TotalPrice" contenteditable="true">
-                      {{ "{:,.2f}".format(item.TotalPrice) if item.TotalPrice else '' }}
+                      {{ "{:,.2f}".format(item.TotalPrice) if item.TotalPrice is defined and item.TotalPrice is not none else '' }}
                     </div>
                   </dd>
 
                   <dt class="col-sm-4">Original Received Qty.</dt>
                   <dd class="col-sm-8">
                     <div class="field-box" data-field="TotalQuantity" contenteditable="true">
-                      {{ "{:,}".format(item.TotalQuantity) if item.TotalQuantity else '' }}
+                      {{ "{:,}".format(item.TotalQuantity) if item.TotalQuantity is defined and item.TotalQuantity is not none else '' }}
                     </div>
                   </dd>
 
@@ -519,19 +517,11 @@
       }
     }
 
-        /**
-     * Helper function to get a numeric value from a contenteditable field.
-     * Returns 0 if the field is not found or is not a valid number.
-     */
     function getNumericFieldValue(cardEl, fieldName) {
-      const el = cardEl.querySelector(`[data-field="${fieldName}"]`);
-      if (!el) return 0; // Default to 0 for fields like upcharge/discount if not present
-
-      const text = el.textContent.trim().replace(/,/g, '');
-      if (text === '') return 0;
-
-      const val = parseFloat(text);
-      return isNaN(val) ? 0 : val;
+      const text = getFieldValue(cardEl, fieldName);
+      if (!/^[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d*)?|\.\d+)$/.test(text)) return null;
+      const value = Number(text.replace(/,/g, ''));
+      return Number.isFinite(value) ? value : null;
     }
 
     /**
@@ -539,20 +529,20 @@
      */
     function recalculateUSDCost(cardEl) {
       const price = getNumericFieldValue(cardEl, 'TotalPrice');
-      const upcharge = getNumericFieldValue(cardEl, 'TotalUpcharge'); // Will be 0 if field doesn't exist
-      const discount = getNumericFieldValue(cardEl, 'TotalDiscount'); // Will be 0 if field doesn't exist
+      const upcharge = getNumericFieldValue(cardEl, 'TotalUpcharge') ?? 0;
+      const discount = getNumericFieldValue(cardEl, 'TotalDiscount') ?? 0;
       const quantity = getNumericFieldValue(cardEl, 'TotalQuantity');
 
       const costField = cardEl.querySelector('[data-field="USD_Actual_Cost_$"]');
       if (!costField) return; // Exit if the cost field isn't on the card
 
-      if (quantity > 0) {
+      if (price !== null && quantity > 0) {
         const paymentDiscount = cardEl.querySelector('[data-early-payment-discount]');
         const paymentFactor = paymentDiscount?.checked ? 1 - Number(paymentDiscount.value) / 100 : 1;
         const cost = (price + upcharge - discount) * paymentFactor / quantity;
         costField.textContent = cost.toFixed(4); // Match 4-decimal precision
       } else {
-        costField.textContent = ''; // Clear if quantity is 0 or invalid
+        costField.textContent = '';
       }
     }
 
@@ -594,11 +584,11 @@
       document.querySelectorAll('.po-field').forEach(div => {
         div.addEventListener('blur', async e => {
           const po = e.target.textContent.trim();
-          const itemIdx = e.target.dataset.itemIdx;
-          const select = document.querySelector(`.card[data-item-idx="${itemIdx}"] .bc-item-select`);
+          const card = e.target.closest('.card');
+          const select = card.querySelector('.bc-item-select');
           if (!po || !select) return;
 
-          select.innerHTML = '<option>Loading...</option>';
+          select.innerHTML = '<option value="">Loading...</option>';
           try {
             const res = await fetch(`/bc-options?vendor=nunhems&po=${encodeURIComponent(po)}`);
             if (!res.ok) throw new Error(await res.text());
@@ -628,7 +618,7 @@
 
           } catch (error) {
             console.error('Failed to fetch BC items:', error);
-            select.innerHTML = '<option value="ERROR">Error loading items</option>';
+            select.innerHTML = '<option value="">Error loading items</option>';
           }
         });
       });
@@ -692,24 +682,25 @@
     }
 
     document.getElementById('create-lots-btn')?.addEventListener('click', () => {
-      const cards = document.querySelectorAll('.card');
+      const cards = Array.from(document.querySelectorAll('.card')).filter(card => !card.dataset.createdLot);
       if (cards.length === 0) return StokesLots.show("No items found to create.");
 
       const listElement = document.getElementById('lot-selection-list');
       listElement.innerHTML = ''; // Clear previous items
+      document.getElementById('select-all-lots').checked = true;
 
       // Populate the modal with all lots from the page
       cards.forEach(card => {
         const name = card.querySelector('.item-header')?.textContent.trim() || 'Unnamed Item';
-        const itemIdx = card.dataset.itemIdx;
-
         const listItem = document.createElement('li');
-        listItem.innerHTML = `
-          <label>
-            <input type="checkbox" class="lot-item-checkbox" data-item-idx="${itemIdx}" checked />
-            ${name}
-          </label>
-        `;
+        const label = document.createElement('label');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'lot-item-checkbox';
+        checkbox.dataset.itemIdx = card.dataset.itemIdx;
+        checkbox.checked = true;
+        label.append(checkbox, ` ${name}`);
+        listItem.append(label);
         listElement.appendChild(listItem);
       });
 
@@ -720,7 +711,7 @@
 
     // Add a new event listener for the "Select All" checkbox
     document.getElementById('select-all-lots').addEventListener('change', function(e) {
-        document.querySelectorAll('#lot-selection-list .lot-item-checkbox').forEach(checkbox => {
+      document.querySelectorAll('#lot-selection-list .lot-item-checkbox').forEach(checkbox => {
             checkbox.checked = e.target.checked;
         });
     });
@@ -752,6 +743,7 @@
         for (const checkbox of selectedCheckboxes) {
           const itemIdx = checkbox.dataset.itemIdx;
           const card = document.querySelector(`.card[data-item-idx="${itemIdx}"]`);
+          if (!card || card.dataset.createdLot) continue;
 
           let bcItemNo = getFieldValue(card, 'BCItemNo');
           if (bcItemNo === 'Other') {
@@ -787,7 +779,7 @@
               TotalPrice:    getFieldValue(card, 'TotalPrice').replace(/,/g, '')
           };
 
-          if (!data.BCItemNo || !data.VendorLotNo) {
+          if (!data.BCItemNo || data.BCItemNo === 'ERROR' || !data.VendorLotNo) {
               await StokesLots.show(`Skipping item. Missing BC Item No. or Vendor Lot No. for card:\n${card.querySelector('.item-header').textContent.trim()}`);
               continue;
           }
@@ -810,6 +802,7 @@
               if (res.ok && json.status === 'success' && json.Lot_No) {
               card.style.border = '2px solid green';
               const newLotNo = json.Lot_No;
+              card.dataset.createdLot = newLotNo;
               creationResults.push({ vendorLot: data.VendorLotNo, bcLot: newLotNo, status: 'Success' });
 
               // Find the definition list (<dl>) inside the card
@@ -832,6 +825,7 @@
               }
             } else {
                 const partial = json.status === 'partial' && json.Lot_No;
+                if (partial) card.dataset.createdLot = json.Lot_No;
                 card.style.border = partial ? '2px solid #fd7e14' : '2px solid red';
                 const errorMessage = json.message || 'An unknown error occurred.';
                 creationResults.push({ vendorLot: data.VendorLotNo, bcLot: json.Lot_No || 'N/A', status: 'Failed', error: errorMessage });

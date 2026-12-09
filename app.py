@@ -1001,15 +1001,22 @@ def index():
             bc_environment = environment
             bc_target = {"environment": bc_environment, "company": BC_COMPANY}
             pkg_descs = load_package_descriptions(user_token, **bc_target)
+            extraction_issues = []
             try:
-                grouped_results = extract_nunhems_data_from_bytes(pdf_files, pkg_descs)
-                if not grouped_results:
-                    raise NunhemsInvoiceError("No Nunhems invoice lines were found in the uploaded PDFs.")
+                grouped_results = extract_nunhems_data_from_bytes(pdf_files, pkg_descs, issues=extraction_issues)
             except NunhemsInvoiceError as exc:
+                grouped_results = {}
+                extraction_issues.append(str(exc))
+            if not grouped_results:
                 return render_template(
-                    "message.html", title="Nunhems invoice needs review",
-                    message=str(exc), action_endpoint="index", action_label="Back to Invoice Processor",
+                    "index.html", selected_vendor=vendor,
+                    extraction_issues=extraction_issues or [
+                        "No Nunhems invoice lines were found in the uploaded PDFs. Add the complete invoice PDF."
+                    ],
+                    kamterter_us_label=KAMTERTER_BC_TARGETS["kamterter_us"]["label"],
                 ), 422
+            for issue in extraction_issues:
+                app.logger.warning("Nunhems extraction issue: %s", issue)
             treatments1 = load_treatments("Lot_Treatments_Card_Excel", user_token, environment=bc_environment)
             treatments2 = load_treatments("Lot_Treatments_Card_2_Excel", user_token, environment=bc_environment)
 

@@ -33,6 +33,60 @@ def test_no_valid_pdf_keeps_bad_request_status_and_message(offline_ui_app, monke
     assert 'href="/"' in html
 
 
+def test_nunhems_failed_extraction_keeps_the_upload_form(offline_ui_app, monkeypatch):
+    app = offline_ui_app
+    detail = "Rename the PDFs so each has a distinct filename, then upload them again."
+
+    def rejected_upload(pdf_files, pkg_descs, *, issues):
+        raise app.NunhemsInvoiceError(detail)
+
+    monkeypatch.setattr(app, "extract_nunhems_data_from_bytes", rejected_upload)
+    client = _authenticated_client(app, monkeypatch)
+    response = client.post("/", data={"vendor": "nunhems", "pdfs": (io.BytesIO(b"sample"), "invoice.pdf")})
+    html = response.get_data(as_text=True)
+
+    assert response.status_code == 422
+    assert detail in html
+    assert 'id="extract-form"' in html
+    assert '<option value="nunhems" selected>' in html
+    assert "Back to Invoice Processor" not in html
+    assert 'id="create-lots-btn"' not in html
+
+
+def test_nunhems_partial_extraction_keeps_available_lots_on_review(offline_ui_app, monkeypatch, caplog):
+    app = offline_ui_app
+    detail = "Invoice 7212345692 is missing its USD subtotal. Check that all pages were uploaded."
+
+    def partial_upload(pdf_files, pkg_descs, *, issues):
+        issues.append(detail)
+        return {"invoice.pdf": [{
+            "VendorInvoiceNo": "7212345691",
+            "PurchaseOrder": "PO-91234",
+            "VendorItemDescription": "SPINACH HYBRID SAMPLE SEED",
+            "VendorLotNo": "36123001",
+            "VendorBatchNo": "0000004321",
+            "PackageDescription": "1,000,000 SEEDS",
+            "TotalQuantity": 1000,
+            "TotalPrice": 2345.60,
+        }]}
+
+    monkeypatch.setattr(app, "extract_nunhems_data_from_bytes", partial_upload)
+    monkeypatch.setattr(app, "load_treatments", lambda *args, **kwargs: [])
+    monkeypatch.setattr(app, "prefill_tracking_numbers", lambda *args: None)
+    client = _authenticated_client(app, monkeypatch)
+    response = client.post("/", data={"vendor": "nunhems", "pdfs": (io.BytesIO(b"sample"), "invoice.pdf")})
+    html = response.get_data(as_text=True)
+
+    assert response.status_code == 200
+    assert detail not in html
+    assert detail in caplog.text
+    assert 'data-item-idx="0-0"' in html
+    assert 'id="create-lots-btn"' in html
+    assert "36123001" in html
+    assert "2,345.60" in html
+    assert "Invoice package 1,000,000 SEEDS" not in html
+
+
 def test_missing_auth_code_keeps_failure_status_and_message(offline_ui_app):
     response = offline_ui_app.app.test_client().get(offline_ui_app.REDIRECT_PATH)
     assert response.status_code == 400

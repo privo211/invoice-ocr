@@ -95,7 +95,7 @@ def test_uploaded_shipment_pdf_prefills_supported_vendor_review_page(
     extractor_name = f"extract_{vendor}_data_from_bytes"
     monkeypatch.setattr(
         offline_upload_app, extractor_name,
-        lambda pdf_files, pkg_descs: {"invoice.pdf": [deepcopy(item)]},
+        lambda pdf_files, pkg_descs, **kwargs: {"invoice.pdf": [deepcopy(item)]},
     )
     shipment_filename = f"{vendor}-shipment.pdf"
     shipment = _pdf_bytes([

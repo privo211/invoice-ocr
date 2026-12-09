@@ -837,6 +837,12 @@
             VendorDescription: getFieldValue(card, 'VendorDescription')
           };
 
+          if (!data.BCItemNo || !data.VendorLotNo) {
+            const name = card.querySelector('.item-header')?.textContent.trim() || 'Unnamed Item';
+            await StokesLots.show(`Skipping item. Missing BC Item No. or Vendor Lot No.\n${name}`);
+            continue;
+          }
+
           try {
             const res = await fetch('/create-lot', {
               method: 'POST',

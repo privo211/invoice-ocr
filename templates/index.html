@@ -18,6 +18,13 @@
         <p>{{ 'Select a vendor and add your PDF files.' if session.get('user_token') else 'Sign in to process your vendor invoices.' }}</p>
       </div>
       {% if session.get('user_token') %}
+        {% if extraction_issues %}
+          <div class="alert alert-danger text-break" role="alert">
+            <ul class="mb-0">
+              {% for issue in extraction_issues %}<li>{{ issue }}</li>{% endfor %}
+            </ul>
+          </div>
+        {% endif %}
         <form id="extract-form" class="site-home-form" action="/" method="post" enctype="multipart/form-data">
           <div class="site-form-field">
             <label class="site-label" for="vendor">Vendor</label>
@@ -25,7 +32,7 @@
               <option value="sakata">Sakata (LIVE)</option>
               <option value="hm_clause">HM Clause (LIVE)</option>
               <option value="seminis">Seminis (LIVE)</option>
-              <option value="nunhems">Nunhems (LIVE)</option>
+              <option value="nunhems"{% if selected_vendor == 'nunhems' %} selected{% endif %}>Nunhems (LIVE)</option>
               <option value="syngenta">Syngenta (LIVE)</option>
               <option value="kamterter">Kamterter (Canada LIVE)</option>
               <option value="kamterter_us">Kamterter ({{ kamterter_us_label }})</option>
