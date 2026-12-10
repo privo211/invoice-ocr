@@ -22,6 +22,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 from citron_purchasing import CitronDraftError, create_citron_draft
+from purchase_invoice_api import PURCHASE_INVOICE_API, purchase_header_payload, purchase_line_payload
 from vendor_extractors.citron import CITRON_GL_ACCOUNT_NO, CITRON_VENDOR_NO, citron_service_description, extract_citron_invoice
 from vendor_extractors.sakata import load_package_descriptions, get_po_items
 from vendor_extractors.hm_clause import extract_hm_clause_data_from_bytes, find_best_hm_clause_package_description
@@ -896,7 +897,7 @@ def _review_citron_upload():
     directory = Path(app.config["UPLOAD_FOLDER"]) / "citron"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     cutoff = time.time() - CITRON_REVIEW_SECONDS
-    for expired in directory.glob("review-*.pdf"):
+    for expired in directory.glob("review-*"):
         try:
             if expired.stat().st_mtime < cutoff:
                 expired.unlink()
@@ -964,7 +965,7 @@ def create_citron_invoice():
         return _render_citron(invoice, token, error=str(exc), status=502)
     except (requests.RequestException, OSError, ValueError, KeyError, TypeError):
         app.logger.warning("Could not confirm the Citron draft or attachment for invoice %s", invoice["number"])
-        return _render_citron(invoice, token, error="Could not confirm the invoice or attachment. Retry to check Business Central for the existing invoice.", status=502)
+        return _render_citron(invoice, token, error="Could not confirm this upload. Retry from this card to check the same submission.", status=502)
     return _render_citron(invoice, token, result=result)
 
 
@@ -1388,7 +1389,7 @@ def create_purchase_invoice():
     # Build the Native API Base URL using Publisher/Group/Version from AL code
     api_base = (
         f"https://api.businesscentral.dynamics.com/v2.0/"
-        f"{BC_TENANT}/{bc_env}/api/PVORA/VendorInvoiceAutomation/v2.0/"
+        f"{BC_TENANT}/{bc_env}/api/{PURCHASE_INVOICE_API}/"
         f"companies({company_id})"
     )
     
@@ -1397,13 +1398,10 @@ def create_purchase_invoice():
     lines_url = f"{api_base}/PurchaseLines"
 
     # 4. Create Header
-    header_payload = {
-        "Document_Type": "Invoice",
-        "Vendor_Name": US_KAMTERTER_VENDOR if us_invoice else data.get("Buy_from_Vendor_Name"),
-        "Vendor_Invoice_No": review["invoice"] if us_invoice else data.get("Vendor_Invoice_No"),
-        # We try sending date here, but BC usually overwrites it
-        "Document_Date": bc_date 
-    }
+    header_payload = purchase_header_payload(
+        US_KAMTERTER_VENDOR if us_invoice else data.get("Buy_from_Vendor_Name"),
+        review["invoice"] if us_invoice else data.get("Vendor_Invoice_No"), bc_date,
+    )
 
     app.logger.info("=== CREATE PURCHASE HEADER REQUEST ===")
     app.logger.info(f"Payload: {json.dumps(header_payload, indent=2)}")
@@ -1461,16 +1459,10 @@ def create_purchase_invoice():
     
     for idx, line in enumerate(purchase_lines, start=1):
         
-        line_payload = {
-            "Document_Type": "Invoice",
-            "Document_No": document_no,
-            "Line_No": current_line_no, 
-            "Type": line["Type"],                 
-            "No": line["No"],
-            "Description": line.get("Description", ""),
-            "Quantity": float(line["Quantity"]),
-            "Direct_Unit_Cost": float(line["Direct_Unit_Cost"])
-        }
+        line_payload = purchase_line_payload(
+            document_no, current_line_no, line["Type"], line["No"], line.get("Description", ""),
+            line["Quantity"], line["Direct_Unit_Cost"],
+        )
         
         line_resp = requests.post(lines_url, headers=headers, json=line_payload)
         

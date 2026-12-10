@@ -17,7 +17,7 @@
       {% for card in cards %}
         {% set invoice = card.invoice %}
         {% set result = card.result %}
-        {% set created = result and not result.existing and not result.resumed %}
+        {% set created = result and not result.resumed %}
         <article class="card p-3 mb-4{% if created %} border-success border-2{% endif %}" data-citron-card>
           {% if invoice or card.filename or result %}
             <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
@@ -102,11 +102,7 @@
                 <div class="d-flex justify-content-end">
                   {% if result %}
                     <button type="button" class="btn btn-secondary" disabled>
-                      {%- if result.posted %}Invoice Already Posted
-                      {%- elif result.existing %}Invoice Already Exists
-                      {%- elif result.resumed %}Invoice Ready
-                      {%- else %}Invoice Created
-                      {%- endif -%}
+                      {{- 'Invoice Ready' if result.resumed else 'Invoice Created' -}}
                     </button>
                   {% else %}
                     <button type="submit" class="btn btn-success create-invoice-btn">Create Purchase Invoice</button>

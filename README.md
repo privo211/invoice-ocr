@@ -287,18 +287,15 @@ quantity and unit price. The attachment keeps the uploaded filename. The result 
 invoice number. DocFlow logs discrepancies in totals or dates. Review, post, and pay
 through the usual BC flow.
 
+Citron uses Kamterter’s `PurchaseHeaders` and `PurchaseLines` API to create the
+invoice and its service line. The standard API supplies the due date, tax,
+location, dimensions, and attachment. Each new upload can create a new unposted
+invoice, including a repeat upload of the same PDF. Retrying from the same card
+resumes that upload’s submission.
+
 Keep the `uploads/citron` directory private and shared by the app's workers on
 the same host. A review expires after eight hours. New Citron uploads clean up
-expired PDFs. If invoice creation timed out and BC has no matching invoice,
-reconcile the original request before clearing the matching
-`<scope>-<invoice-number>.state` file whose contents are `pending`. This lets the
-user retry without risking a second invoice while the first request is still
-processing.
-
-On retry, Citron checks a matching unposted invoice against the `PurchaseHeaders`
-API also used by Kamterter. If a recorded invoice was deleted and BC confirms no
-matching invoice remains, the next submission can create a replacement. A posted
-match still blocks a duplicate.
+expired review files.
 
 Run the offline pilot checks with `python3 -m pytest -q test_citron_workflow.py`.
 
