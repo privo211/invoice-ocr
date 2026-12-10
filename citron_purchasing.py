@@ -13,6 +13,9 @@ import requests
 
 logger = logging.getLogger(__name__)
 
+CITRON_LOCATION_CODE = "THOROLD"
+CITRON_TAX_GROUP_CODE = "SUPPLIES"
+
 
 class CitronDraftError(Exception):
     """A problem the pilot can explain without exposing credentials or API payloads."""
@@ -91,6 +94,15 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
     elif state:
         raise CitronDraftError("A previous submission has an unresolved result. Reconcile it in the sandbox before retrying.")
     else:
+        locations = call("GET", "locations", operation="looking up the invoice location", params={
+            "$filter": f"code eq {_quoted(CITRON_LOCATION_CODE)}",
+            "$select": "id",
+            "$top": 2,
+        }).json()["value"]
+        if len(locations) != 1:
+            raise CitronDraftError(f"Location {CITRON_LOCATION_CODE} could not be resolved in the sandbox.")
+        location_id = str(UUID(locations[0]["id"]))
+
         _write_state(state_path, "pending")
         response = call("POST", "purchaseInvoices", operation=None, json={
             "vendorNumber": settings["vendor_no"],
@@ -102,8 +114,10 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
                 "lineType": "Account",
                 "lineObjectNumber": settings["account_no"],
                 "description": f"Citron Hygiene service {invoice['period_start']} to {invoice['period_end']}",
+                "locationId": location_id,
                 "quantity": float(Decimal(invoice.get("quantity", "1"))),
                 "unitCost": float(Decimal(invoice.get("unit_cost", invoice["subtotal"]))),
+                "taxCode": CITRON_TAX_GROUP_CODE,
             }],
         })
         # A timeout or server error could arrive after the draft committed. Keep the marker in that case.
@@ -111,7 +125,12 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
             state_path.unlink()
         created_id = str(UUID(_check_response(response, "creating the invoice").json()["id"]))
         _write_state(state_path, created_id)
-        draft = call("GET", f"purchaseInvoices({created_id})", operation="checking the new invoice").json()
+        draft = call("GET", f"purchaseInvoices({created_id})", operation="checking the new invoice", params={
+            "$expand": "purchaseInvoiceLines",
+        }).json()
+        lines = draft.get("purchaseInvoiceLines")
+        if isinstance(lines, list):
+            logger.info("Citron invoice %s returned %s purchase lines immediately after creation", draft["number"], len(lines))
 
     if draft.get("status") != "Draft":
         return {"number": draft["number"], "existing": True}

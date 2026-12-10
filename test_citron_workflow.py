@@ -13,6 +13,7 @@ from test_lot_creation_fields import app_module, _authenticated_client
 
 
 COMPANY_ID = "11111111-1111-1111-1111-111111111111"
+LOCATION_ID = "22222222-2222-2222-2222-222222222222"
 
 
 def invoice_pdf(total="123.06", line_amount="108.90", number="INV12345"):
@@ -43,6 +44,7 @@ class Sandbox:
         self.fail_attachment = False
         self.fail_creation = False
         self.creation_rejection = None
+        self.location_available = True
 
     def request(self, method, url, **kwargs):
         assert "/Sandbox-Citron/api/v2.0/" in url
@@ -52,6 +54,9 @@ class Sandbox:
             assert kwargs["params"] == {"$filter": "name eq 'Demo Canada'"}
             return self.response(200, {"value": [{"id": COMPANY_ID}]})
         endpoint = url.split(f"companies({COMPANY_ID})/", 1)[1]
+        if method == "GET" and endpoint == "locations":
+            assert kwargs["params"]["$filter"] == "code eq 'THOROLD'"
+            return self.response(200, {"value": [{"id": LOCATION_ID}] if self.location_available else []})
         if method == "GET" and endpoint == "purchaseInvoices":
             found = re.fullmatch(r"vendorNumber eq '12444' and vendorInvoiceNumber eq '(INV\d+)'", kwargs["params"]["$filter"])
             assert found
@@ -63,20 +68,24 @@ class Sandbox:
             if self.creation_rejection:
                 status, code = self.creation_rejection
                 return self.response(status, {"error": {"code": code, "message": "Private error detail"}})
+            line, = data["purchaseInvoiceLines"]
+            assert line["locationId"] == LOCATION_ID
+            tax = 14.16 if line.get("taxCode") == "SUPPLIES" else 0
             invoice_id = str(uuid4())
             self.invoice = self.invoices[invoice_id] = {
                 "vendorInvoiceNumber": data["vendorInvoiceNumber"],
                 "number": f"PI-{100 + len(self.invoices)}", "id": invoice_id,
                 "status": "Draft", "invoiceDate": data["invoiceDate"],
                 "dueDate": data["dueDate"], "totalAmountExcludingTax": 108.90,
-                "totalTaxAmount": 14.16, "totalAmountIncludingTax": 123.06,
+                "totalTaxAmount": tax, "totalAmountIncludingTax": round(108.90 + tax, 2),
             }
             return self.response(201, self.invoice)
         invoice_path = re.fullmatch(r"purchaseInvoices\(([^)]+)\)(/documentAttachments)?", endpoint)
         if method == "GET" and invoice_path:
             invoice_id, related = invoice_path.groups()
             if not related:
-                return self.response(200, self.invoices[invoice_id])
+                assert kwargs["params"] == {"$expand": "purchaseInvoiceLines"}
+                return self.response(200, {**self.invoices[invoice_id], "purchaseInvoiceLines": [{"id": str(uuid4())}]})
             filename = f"Citron-{self.invoices[invoice_id]['vendorInvoiceNumber']}.pdf"
             assert kwargs["params"] == {"$filter": f"fileName eq '{filename}'"}
             return self.response(200, {"value": [row for row in self.attachments.values() if row["parentId"] == invoice_id]})
@@ -135,7 +144,7 @@ def review(client, pdf):
     return re.search(r'name="review_token" value="([^"]+)"', html)[1]
 
 
-def test_create_draft_and_resubmit_same_invoice(pilot):
+def test_create_draft_and_resubmit_same_invoice(pilot, caplog):
     client, sandbox = pilot
     pdf = invoice_pdf()
     assert 'value="citron"' in client.get("/").get_data(as_text=True)
@@ -148,11 +157,13 @@ def test_create_draft_and_resubmit_same_invoice(pilot):
     assert 'class="btn btn-secondary" disabled>Invoice Created</button>' in html
     assert "alert-success" not in html and "alert-warning" not in html
     assert "simulated" not in html.lower() and "preview" not in html.lower()
+    assert "could not be matched to the review" not in caplog.text
     assert sandbox.pdf == pdf
     assert sandbox.create_calls == [{
         "vendorNumber": "12444", "vendorInvoiceNumber": "INV12345", "invoiceDate": "2026-12-01",
         "dueDate": "2027-01-04", "pricesIncludeTax": False,
         "purchaseInvoiceLines": [{"lineType": "Account", "lineObjectNumber": "608300", "quantity": 6,
+                                  "locationId": LOCATION_ID, "taxCode": "SUPPLIES",
                                   "unitCost": 18.15, "description": "Citron Hygiene service 2026-12-01 to 2026-12-31"}],
     }]
     sandbox.invoice["status"] = "Paid"
@@ -179,6 +190,19 @@ def test_attachment_retry_keeps_the_same_draft(pilot, caplog):
     assert "BC Purchase Invoice #: PI-100" in html and "alert-warning" not in html
     assert "totals match: False" in caplog.text
     assert sandbox.pdf == pdf and len(sandbox.create_calls) == 1
+
+
+def test_missing_location_does_not_create_an_invoice_or_block_retry(pilot):
+    client, sandbox = pilot
+    token = review(client, invoice_pdf())
+    sandbox.location_available = False
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 502 and "Location THOROLD could not be resolved" in response.get_data(as_text=True)
+    assert not sandbox.create_calls
+
+    sandbox.location_available = True
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 200 and len(sandbox.create_calls) == 1
 
 
 def test_uncertain_invoice_creation_is_not_reposted(pilot):
