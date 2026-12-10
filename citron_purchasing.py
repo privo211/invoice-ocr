@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 CITRON_LOCATION_CODE = "THOROLD"
 CITRON_TAX_GROUP_CODE = "SUPPLIES"
 CITRON_DIMENSIONS = {"DEPARTMENT": "ADM-GEN", "VENDOR": "SUPPLIES"}
+POSTED_STATUSES = {"Open", "Paid", "Canceled", "Corrective"}
 
 
 class CitronDraftError(Exception):
@@ -152,23 +153,73 @@ def _ensure_service_line(call, draft_id, account_no, invoice, location_id):
         raise CitronDraftError("Business Central did not return the expected Citron service line.")
 
 
+def _recorded_invoice_id(state):
+    stage, separator, value = state.partition(":")
+    if separator and stage not in {"lines", "attachment", "complete"}:
+        return None
+    try:
+        return UUID(value if separator else stage)
+    except ValueError:
+        return None
+
+
+def _verified_invoice(call, invoice_id):
+    response = call("GET", f"purchaseInvoices({invoice_id})", operation=None)
+    invoice = None if response.status_code == 404 else _check_response(response, "verifying the invoice number").json()
+    if invoice and invoice.get("status") in POSTED_STATUSES:
+        return invoice
+
+    # The standard API reads an aggregate. Check the same purchase header that Kamterter uses.
+    headers = call("GET", "PurchaseHeaders", api_version="PVORA/VendorInvoiceAutomation/v2.0",
+                   operation="verifying the unposted purchase header", params={
+                       "$filter": f"SystemId eq {invoice_id}", "$select": "SystemId,No",
+                   }).json()["value"]
+    if not headers:
+        if invoice:
+            if invoice.get("status") not in {"Draft", "In Review"}:
+                raise CitronDraftError(f"Business Central could not verify the status of invoice {invoice['number']}.")
+            logger.warning("Citron invoice %s is still in the API but its purchase header is missing", invoice["number"])
+        return None
+    if (invoice is None or len(headers) != 1 or UUID(headers[0]["SystemId"]) != invoice_id
+            or headers[0]["No"] != invoice["number"]):
+        raise CitronDraftError("Business Central returned conflicting purchase invoice records. Review the invoice before retrying.")
+    return invoice
+
+
 def _ensure_draft(call, settings, invoice, pdf_path, state_path):
-    state = state_path.read_text(encoding="ascii") if state_path.exists() else ""
-    matches = call("GET", "purchaseInvoices", operation="checking for an existing invoice", params={
+    state = state_path.read_text(encoding="ascii").strip() if state_path.exists() else ""
+    listed = call("GET", "purchaseInvoices", operation="checking for an existing invoice", params={
         "$filter": (f"vendorNumber eq {_quoted(settings['vendor_no'])} and "
                     f"vendorInvoiceNumber eq {_quoted(invoice['number'])}"),
-        "$top": 2,
-    }).json()["value"]
+        "$select": "id,status",
+    }).json()
+    if listed.get("@odata.nextLink"):
+        raise CitronDraftError("Multiple matching invoices already exist in Business Central. Review them before continuing.")
+
+    listed_ids = [UUID(row["id"]) for row in listed["value"]]
+    recorded_id = _recorded_invoice_id(state)
+    if recorded_id and recorded_id not in listed_ids:
+        listed_ids.append(recorded_id)
+    posted_ids = {UUID(row["id"]) for row in listed["value"] if row.get("status") in POSTED_STATUSES}
+    matches = []
+    for invoice_id in listed_ids:
+        if verified := _verified_invoice(call, invoice_id):
+            matches.append(verified)
+        elif invoice_id in posted_ids:
+            raise CitronDraftError("Business Central found a posted invoice but could not confirm its record. Review it before retrying.")
     if len(matches) > 1:
         raise CitronDraftError("Multiple matching invoices already exist in Business Central. Review them before continuing.")
 
     location_id = None
+    created_now = False
     if matches:
         draft = matches[0]
+        if draft["vendorNumber"] != settings["vendor_no"] or draft["vendorInvoiceNumber"] != invoice["number"]:
+            raise CitronDraftError(f"Business Central invoice {draft['number']} has a different vendor or invoice reference. Review it before retrying.")
         draft_id = UUID(draft["id"])
         if state not in {str(draft_id), f"lines:{draft_id}", f"attachment:{draft_id}"}:
-            return {"number": draft["number"], "existing": True}
-    elif state:
+            return {"number": draft["number"], "existing": True, "posted": draft.get("status") in POSTED_STATUSES}
+    elif state and not recorded_id:
         raise CitronDraftError("A previous submission has an unresolved result. Reconcile it in the sandbox before retrying.")
     else:
         location_id = _location_id(call)
@@ -187,9 +238,10 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
         draft_id = UUID(draft["id"])
         state = f"lines:{draft_id}"
         _write_state(state_path, state)
+        created_now = True
 
     if draft.get("status") != "Draft":
-        return {"number": draft["number"], "existing": True}
+        return {"number": draft["number"], "existing": True, "posted": draft.get("status") in POSTED_STATUSES}
     if state == f"lines:{draft_id}":
         try:
             _ensure_service_line(call, draft_id, settings["account_no"], invoice, location_id or _location_id(call))
@@ -219,30 +271,31 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
             draft["number"], amounts_match, dates_match,
         )
     _write_state(state_path, f"complete:{draft_id}")
-    return {"number": draft["number"], "existing": False}
+    return {"number": draft["number"], "existing": False, "resumed": not created_now}
 
 
 def create_citron_draft(tenant, token, settings, invoice, pdf_path):
     scope = "\0".join((tenant, settings["environment"], settings["company"], settings["vendor_no"]))
     prefix = sha256(scope.casefold().encode()).hexdigest()[:16]
     state_path = pdf_path.parent / f"{prefix}-{invoice['number']}.state"
-    api = f"https://api.businesscentral.dynamics.com/v2.0/{quote(tenant, safe='')}/{quote(settings['environment'], safe='')}/api/v2.0"
+    api = f"https://api.businesscentral.dynamics.com/v2.0/{quote(tenant, safe='')}/{quote(settings['environment'], safe='')}/api"
 
     with state_path.with_suffix(".lock").open("a") as lock, requests.Session() as http:
         # DocFlow's local upload directory is shared by its worker processes.
         flock(lock, LOCK_EX)
         http.headers.update({"Authorization": f"Bearer {token}"})
-        company_response = http.get(f"{api}/companies", params={
+        company_response = http.get(f"{api}/v2.0/companies", params={
             "$filter": f"name eq {_quoted(settings['company'])}",
         }, timeout=30, allow_redirects=False)
         _check_response(company_response, "looking up the sandbox company")
         companies = company_response.json()["value"]
         if len(companies) != 1:
             raise CitronDraftError("The configured Citron sandbox company could not be resolved uniquely.")
-        company_api = f"{api}/companies({UUID(companies[0]['id'])})"
+        company_path = f"companies({UUID(companies[0]['id'])})"
 
-        def call(method, endpoint, *, operation, **kwargs):
-            response = http.request(method, f"{company_api}/{endpoint}", timeout=30, allow_redirects=False, **kwargs)
+        def call(method, endpoint, *, operation, api_version="v2.0", **kwargs):
+            response = http.request(method, f"{api}/{api_version}/{company_path}/{endpoint}",
+                                    timeout=30, allow_redirects=False, **kwargs)
             return _check_response(response, operation) if operation is not None else response
 
         return _ensure_draft(call, settings, invoice, pdf_path, state_path)

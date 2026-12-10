@@ -35,6 +35,9 @@ def invoice_pdf(total="123.06", line_amount="108.90", number="INV12345"):
 class Sandbox:
     def __init__(self):
         self.invoices = {}
+        self.missing_headers = set()
+        self.header_api_available = True
+        self.invoice_count = 0
         self.lines = {}
         self.dimensions = {}
         self.attachments = {}
@@ -51,8 +54,20 @@ class Sandbox:
         self.fail_vendor_dimension = False
 
     def request(self, method, url, **kwargs):
-        assert "/Sandbox-Citron/api/v2.0/" in url
         assert kwargs["allow_redirects"] is False
+        if url.endswith(f"/Sandbox-Citron/api/PVORA/VendorInvoiceAutomation/v2.0/companies({COMPANY_ID})/PurchaseHeaders"):
+            assert method == "GET"
+            if not self.header_api_available:
+                return self.response(404, {})
+            match = re.fullmatch(r"SystemId eq ([\w-]+)", kwargs["params"]["$filter"])
+            assert match
+            invoice_id = match[1]
+            invoice = self.invoices.get(invoice_id)
+            headers = [] if not invoice or invoice_id in self.missing_headers else [
+                {"SystemId": invoice_id, "No": invoice["number"]},
+            ]
+            return self.response(200, {"value": headers})
+        assert "/Sandbox-Citron/api/v2.0/" in url
         data = kwargs.get("json")
         if method == "GET" and url.endswith("/companies"):
             assert kwargs["params"] == {"$filter": "name eq 'Demo Canada'"}
@@ -74,9 +89,11 @@ class Sandbox:
                 return self.response(status, {"error": {"code": code, "message": "Private error detail"}})
             assert "purchaseInvoiceLines" not in data
             invoice_id = str(uuid4())
+            self.invoice_count += 1
             self.invoice = self.invoices[invoice_id] = {
+                "vendorNumber": data["vendorNumber"],
                 "vendorInvoiceNumber": data["vendorInvoiceNumber"],
-                "number": f"PI-{100 + len(self.invoices)}", "id": invoice_id,
+                "number": f"PI-{99 + self.invoice_count}", "id": invoice_id,
                 "status": "Draft", "invoiceDate": data["invoiceDate"],
                 "dueDate": data["dueDate"], "totalAmountExcludingTax": 0,
                 "totalTaxAmount": 0, "totalAmountIncludingTax": 0,
@@ -131,7 +148,8 @@ class Sandbox:
         if method == "GET" and invoice_path:
             invoice_id, related = invoice_path.groups()
             if not related:
-                return self.response(200, self.invoices[invoice_id])
+                invoice = self.invoices.get(invoice_id)
+                return self.response(200, invoice) if invoice else self.response(404, {})
             match = re.fullmatch(r"fileName eq '((?:[^']|'')+)'", kwargs["params"]["$filter"])
             assert match
             filename = match[1].replace("''", "'")
@@ -225,7 +243,55 @@ def test_create_draft_and_resubmit_same_invoice(pilot, caplog):
     sandbox.invoice["status"] = "Paid"
     token = review(client, pdf)
     response = client.post("/citron/create-draft", data={"review_token": token})
-    assert "Invoice Already Exists" in response.get_data(as_text=True)
+    assert "Invoice Already Posted" in response.get_data(as_text=True)
+    assert "Invoice Created" not in response.get_data(as_text=True)
+    assert len(sandbox.create_calls) == 1
+
+
+@pytest.mark.parametrize("stale_lookup, legacy_state", [(False, False), (True, False), (True, True)])
+def test_can_recreate_deleted_invoice_when_bc_confirms_it_is_gone(pilot, tmp_path, stale_lookup, legacy_state):
+    client, sandbox = pilot
+    pdf = invoice_pdf()
+    token = review(client, pdf)
+    assert client.post("/citron/create-draft", data={"review_token": token}).status_code == 200
+    removed_id = sandbox.invoice["id"]
+    if legacy_state:
+        state, = (tmp_path / "citron").glob("*.state")
+        state.write_text(removed_id, encoding="ascii")
+    if stale_lookup:
+        sandbox.missing_headers.add(removed_id)
+    else:
+        del sandbox.invoices[removed_id]
+
+    token = review(client, pdf)
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "BC Purchase Invoice #: PI-101" in html and "Invoice Created" in html
+    assert "PI-100" not in html
+    assert len(sandbox.create_calls) == 2
+
+    token = review(client, pdf)
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "BC Purchase Invoice #: PI-101" in html and "Invoice Already Exists" in html
+    assert "Invoice Created" not in html and "border-success" not in html
+    assert len(sandbox.create_calls) == 2
+
+
+def test_unavailable_purchase_header_api_does_not_allow_duplicate(pilot):
+    client, sandbox = pilot
+    pdf = invoice_pdf()
+    token = review(client, pdf)
+    assert client.post("/citron/create-draft", data={"review_token": token}).status_code == 200
+    sandbox.missing_headers.add(sandbox.invoice["id"])
+    sandbox.header_api_available = False
+
+    token = review(client, pdf)
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 502
+    assert "verifying the unposted purchase header" in response.get_data(as_text=True)
     assert len(sandbox.create_calls) == 1
 
 
@@ -288,6 +354,7 @@ def test_attachment_retry_keeps_the_same_draft(pilot, caplog):
     assert response.status_code == 200
     html = response.get_data(as_text=True)
     assert "BC Purchase Invoice #: PI-100" in html and "alert-warning" not in html
+    assert "Invoice Ready" in html and "Invoice Created" not in html
     assert "totals match: False" in caplog.text
     assert sandbox.pdf == pdf and len(sandbox.create_calls) == 1
 

@@ -17,14 +17,15 @@
       {% for card in cards %}
         {% set invoice = card.invoice %}
         {% set result = card.result %}
-        <article class="card p-3 mb-4{% if result %} border-success border-2{% endif %}" data-citron-card>
+        {% set created = result and not result.existing and not result.resumed %}
+        <article class="card p-3 mb-4{% if created %} border-success border-2{% endif %}" data-citron-card>
           {% if invoice or card.filename or result %}
             <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
               {% if invoice or card.filename %}
                 <h2 class="h4 text-break mb-0">{{ (invoice.filename or invoice.number) if invoice else card.filename }}</h2>
               {% endif %}
               {% if result %}
-                <span class="badge bg-success fs-6 text-wrap" role="status" data-citron-feedback tabindex="-1">BC Purchase Invoice #: {{ result.number }}</span>
+                <span class="badge {{ 'bg-success' if created else 'bg-secondary' }} fs-6 text-wrap" role="status" data-citron-feedback tabindex="-1">BC Purchase Invoice #: {{ result.number }}</span>
               {% endif %}
             </div>
           {% endif %}
@@ -100,7 +101,13 @@
               {% if result or settings %}
                 <div class="d-flex justify-content-end">
                   {% if result %}
-                    <button type="button" class="btn btn-secondary" disabled>{{ 'Invoice Already Exists' if result.existing else 'Invoice Created' }}</button>
+                    <button type="button" class="btn btn-secondary" disabled>
+                      {%- if result.posted %}Invoice Already Posted
+                      {%- elif result.existing %}Invoice Already Exists
+                      {%- elif result.resumed %}Invoice Ready
+                      {%- else %}Invoice Created
+                      {%- endif -%}
+                    </button>
                   {% else %}
                     <button type="submit" class="btn btn-success create-invoice-btn">Create Purchase Invoice</button>
                   {% endif %}

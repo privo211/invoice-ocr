@@ -295,6 +295,11 @@ reconcile the original request before clearing the matching
 user retry without risking a second invoice while the first request is still
 processing.
 
+On retry, Citron checks a matching unposted invoice against the `PurchaseHeaders`
+API also used by Kamterter. If a recorded invoice was deleted and BC confirms no
+matching invoice remains, the next submission can create a replacement. A posted
+match still blocks a duplicate.
+
 Run the offline pilot checks with `python3 -m pytest -q test_citron_workflow.py`.
 
 ### Preview the UI with sample data
