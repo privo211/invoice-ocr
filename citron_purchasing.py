@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 CITRON_LOCATION_CODE = "THOROLD"
 CITRON_TAX_GROUP_CODE = "SUPPLIES"
+CITRON_DIMENSIONS = {"DEPARTMENT": "ADM-GEN", "VENDOR": "SUPPLIES"}
 
 
 class CitronDraftError(Exception):
@@ -49,11 +50,18 @@ def _check_response(response, operation):
     raise CitronDraftError(f"Business Central returned HTTP {status} while {operation}. {hint}")
 
 
-def _attach_pdf(call, invoice_id, invoice_number, pdf_path):
-    name = f"Citron-{invoice_number}.pdf"
-    matches = call("GET", f"purchaseInvoices({invoice_id})/documentAttachments", operation="checking for the source PDF", params={
+def _source_attachments(call, invoice_id, name):
+    return call("GET", f"purchaseInvoices({invoice_id})/documentAttachments", operation="checking for the source PDF", params={
         "$filter": f"fileName eq {_quoted(name)}",
     }).json()["value"]
+
+
+def _attach_pdf(call, invoice_id, invoice, pdf_path, *, legacy):
+    legacy_name = f"Citron-{invoice['number']}.pdf"
+    name = invoice.get("filename") or legacy_name
+    matches = _source_attachments(call, invoice_id, name)
+    if legacy and not matches and name != legacy_name:
+        matches = _source_attachments(call, invoice_id, legacy_name)
     if len(matches) > 1:
         raise CitronDraftError("Multiple copies of the source attachment exist. Review them on the invoice.")
     if matches and matches[0]["byteSize"] > 0:
@@ -62,7 +70,7 @@ def _attach_pdf(call, invoice_id, invoice_number, pdf_path):
         return
     if not matches:
         matches = [call("POST", "documentAttachments", operation="creating the attachment", json={
-            "parentId": invoice_id, "parentType": "Purchase Invoice", "fileName": name,
+            "parentId": str(invoice_id), "parentType": "Purchase Invoice", "fileName": name,
         }).json()]
     attachment_id = UUID(matches[0]["id"])
     with pdf_path.open("rb") as source:
@@ -77,6 +85,73 @@ def _write_state(path, value):
     temporary.replace(path)
 
 
+def _location_id(call):
+    locations = call("GET", "locations", operation="looking up the invoice location", params={
+        "$filter": f"code eq {_quoted(CITRON_LOCATION_CODE)}",
+        "$select": "id",
+        "$top": 2,
+    }).json()["value"]
+    if len(locations) != 1:
+        raise CitronDraftError(f"Location {CITRON_LOCATION_CODE} could not be resolved in the sandbox.")
+    return str(UUID(locations[0]["id"]))
+
+
+def _apply_dimensions(call, line_id):
+    endpoint = f"purchaseInvoiceLines({line_id})/dimensionSetLines"
+    for code, value in CITRON_DIMENSIONS.items():
+        operation = f"setting line dimension {code} to {value}"
+        rows = call("GET", endpoint, operation="reading the line dimensions").json()["value"]
+        existing = next((row for row in rows if row["code"] == code), None)
+        if existing is None:
+            call("POST", endpoint, operation=operation, json={"code": code, "valueCode": value})
+        elif existing["valueCode"] != value:
+            call("PATCH", f"{endpoint}({UUID(existing['id'])})", operation=operation,
+                 headers={"If-Match": existing["@odata.etag"]}, json={"valueCode": value})
+
+
+def _purchase_lines(call, endpoint):
+    response = call("GET", endpoint, operation="reading the purchase lines", params={"$top": 2}).json()
+    lines = response["value"]
+    if len(lines) > 1 or response.get("@odata.nextLink"):
+        raise CitronDraftError("Business Central returned multiple purchase lines. Review them before retrying.")
+    return lines
+
+
+def _ensure_service_line(call, draft_id, account_no, invoice, location_id):
+    endpoint = f"purchaseInvoices({draft_id})/purchaseInvoiceLines"
+    lines = _purchase_lines(call, endpoint)
+    payload = {
+        "lineType": "Account",
+        "lineObjectNumber": account_no,
+        "description": invoice["description"],
+        "locationId": location_id,
+        "quantity": float(Decimal(invoice.get("quantity", "1"))),
+        "unitCost": float(Decimal(invoice.get("unit_cost", invoice["subtotal"]))),
+        "discountPercent": 0,
+        "taxCode": CITRON_TAX_GROUP_CODE,
+    }
+    if not lines:
+        line = call("POST", endpoint, operation="creating the Citron service line", json={"sequence": 10000, **payload}).json()
+    else:
+        line = lines[0]
+        if any(line.get(field) != payload[field] for field in ("lineType", "lineObjectNumber")):
+            raise CitronDraftError("Business Central added an unexpected purchase line. Review it before retrying.")
+        if line.get("description") == "Building - Cleaning" and line.get("quantity") == 1 and (
+            line.get("unitCost") == 0 and line.get("amountExcludingTax") == 0
+        ):
+            # Reuse the vendor's unpriced template line when BC inserts it on the new invoice.
+            changes = {field: value for field, value in payload.items() if line.get(field) != value}
+            line_id = UUID(line["id"])
+            line = call("PATCH", f"{endpoint}({line_id})", operation="filling the Citron template line",
+                        headers={"If-Match": line["@odata.etag"]}, json=changes).json()
+        elif any(line.get(field) != value for field, value in payload.items()):
+            raise CitronDraftError("The existing purchase line does not match this Citron invoice. Review it before retrying.")
+    _apply_dimensions(call, UUID(line["id"]))
+    final_lines = _purchase_lines(call, endpoint)
+    if not final_lines or any(final_lines[0].get(field) != value for field, value in payload.items()):
+        raise CitronDraftError("Business Central did not return the expected Citron service line.")
+
+
 def _ensure_draft(call, settings, invoice, pdf_path, state_path):
     state = state_path.read_text(encoding="ascii") if state_path.exists() else ""
     matches = call("GET", "purchaseInvoices", operation="checking for an existing invoice", params={
@@ -87,22 +162,16 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
     if len(matches) > 1:
         raise CitronDraftError("Multiple matching invoices already exist in Business Central. Review them before continuing.")
 
+    location_id = None
     if matches:
         draft = matches[0]
-        if state != str(UUID(draft["id"])):
+        draft_id = UUID(draft["id"])
+        if state not in {str(draft_id), f"lines:{draft_id}", f"attachment:{draft_id}"}:
             return {"number": draft["number"], "existing": True}
     elif state:
         raise CitronDraftError("A previous submission has an unresolved result. Reconcile it in the sandbox before retrying.")
     else:
-        locations = call("GET", "locations", operation="looking up the invoice location", params={
-            "$filter": f"code eq {_quoted(CITRON_LOCATION_CODE)}",
-            "$select": "id",
-            "$top": 2,
-        }).json()["value"]
-        if len(locations) != 1:
-            raise CitronDraftError(f"Location {CITRON_LOCATION_CODE} could not be resolved in the sandbox.")
-        location_id = str(UUID(locations[0]["id"]))
-
+        location_id = _location_id(call)
         _write_state(state_path, "pending")
         response = call("POST", "purchaseInvoices", operation=None, json={
             "vendorNumber": settings["vendor_no"],
@@ -110,33 +179,25 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
             "invoiceDate": invoice["invoice_date"],
             "dueDate": invoice["due_date"],
             "pricesIncludeTax": False,
-            "purchaseInvoiceLines": [{
-                "lineType": "Account",
-                "lineObjectNumber": settings["account_no"],
-                "description": f"Citron Hygiene service {invoice['period_start']} to {invoice['period_end']}",
-                "locationId": location_id,
-                "quantity": float(Decimal(invoice.get("quantity", "1"))),
-                "unitCost": float(Decimal(invoice.get("unit_cost", invoice["subtotal"]))),
-                "taxCode": CITRON_TAX_GROUP_CODE,
-            }],
         })
         # A timeout or server error could arrive after the draft committed. Keep the marker in that case.
         if response.status_code in (400, 401, 403, 404, 409, 422, 429):
             state_path.unlink()
-        created_id = str(UUID(_check_response(response, "creating the invoice").json()["id"]))
-        _write_state(state_path, created_id)
-        draft = call("GET", f"purchaseInvoices({created_id})", operation="checking the new invoice", params={
-            "$expand": "purchaseInvoiceLines",
-        }).json()
-        lines = draft.get("purchaseInvoiceLines")
-        if isinstance(lines, list):
-            logger.info("Citron invoice %s returned %s purchase lines immediately after creation", draft["number"], len(lines))
+        draft = _check_response(response, "creating the invoice").json()
+        draft_id = UUID(draft["id"])
+        state = f"lines:{draft_id}"
+        _write_state(state_path, state)
 
     if draft.get("status") != "Draft":
         return {"number": draft["number"], "existing": True}
-    draft_id = str(UUID(draft["id"]))
+    if state == f"lines:{draft_id}":
+        try:
+            _ensure_service_line(call, draft_id, settings["account_no"], invoice, location_id or _location_id(call))
+        except CitronDraftError as exc:
+            raise CitronDraftError(f"Invoice {draft['number']} exists. {exc}") from exc
+        _write_state(state_path, f"attachment:{draft_id}")
     try:
-        _attach_pdf(call, draft_id, invoice["number"], pdf_path)
+        _attach_pdf(call, draft_id, invoice, pdf_path, legacy=state == str(draft_id))
     except CitronDraftError as exc:
         raise CitronDraftError(f"Invoice {draft['number']} exists. {exc}") from exc
     except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
@@ -144,6 +205,7 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
             f"Invoice {draft['number']} exists. The source PDF attachment could not be confirmed. "
             "Retry from this page to check or attach it to the same invoice."
         ) from exc
+    draft = call("GET", f"purchaseInvoices({draft_id})", operation="checking the invoice totals").json()
     try:
         amounts_match = all(Decimal(str(draft[bc_field])) == Decimal(invoice[field]) for bc_field, field in (
             ("totalAmountExcludingTax", "subtotal"), ("totalTaxAmount", "tax"), ("totalAmountIncludingTax", "total"),
@@ -156,6 +218,7 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
             "Citron invoice %s could not be matched to the review (totals match: %s, dates match: %s)",
             draft["number"], amounts_match, dates_match,
         )
+    _write_state(state_path, f"complete:{draft_id}")
     return {"number": draft["number"], "existing": False}
 
 

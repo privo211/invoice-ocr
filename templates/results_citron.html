@@ -80,7 +80,7 @@
                     <tr>
                       <td class="text-nowrap">G/L Account</td>
                       <td>{{ settings.account_no if settings else '—' }}</td>
-                      <td>Citron Hygiene service {{ invoice.period_start }} to {{ invoice.period_end }}</td>
+                      <td>{{ invoice.description }}</td>
                       <td class="text-end">{{ invoice.quantity or '1' }}</td>
                       <td class="text-end">${{ invoice.unit_cost or invoice.subtotal }}</td>
                       <td class="text-end">${{ invoice.subtotal }}</td>

@@ -1,6 +1,6 @@
 """Extract a single Citron Hygiene invoice from a text PDF."""
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 import re
 
@@ -13,6 +13,12 @@ CITRON_GL_ACCOUNT_NO = "608300"
 DATE = r"(\d{2}/\d{2}/\d{4})"
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 MONEY = rf"\$?[ \t]*({NUMBER}\.\d{{2}})"
+
+
+def citron_service_description(invoice):
+    start = date.fromisoformat(invoice["period_start"])
+    end = date.fromisoformat(invoice["period_end"])
+    return f"Citron - Hygiene Disposal Service {start:%m/%d/%Y} to {end:%m/%d/%Y}"
 
 
 def _service_quantity_and_cost(page, subtotal):

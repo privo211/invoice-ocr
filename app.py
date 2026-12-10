@@ -22,7 +22,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 from citron_purchasing import CitronDraftError, create_citron_draft
-from vendor_extractors.citron import CITRON_GL_ACCOUNT_NO, CITRON_VENDOR_NO, extract_citron_invoice
+from vendor_extractors.citron import CITRON_GL_ACCOUNT_NO, CITRON_VENDOR_NO, citron_service_description, extract_citron_invoice
 from vendor_extractors.sakata import load_package_descriptions, get_po_items
 from vendor_extractors.hm_clause import extract_hm_clause_data_from_bytes, find_best_hm_clause_package_description
 from vendor_extractors.kamterter import extract_kamterter_data_from_bytes
@@ -890,7 +890,8 @@ def _review_citron_upload():
         remaining -= len(contents)
         if remaining < 0:
             return _render_citron(None, None, error="Citron uploads must be 25 MB or smaller in total.", status=400)
-        documents.append((secure_filename(file.filename) or "Uploaded file", contents, file.filename.lower().endswith(".pdf")))
+        filename = Path(file.filename.replace("\\", "/")).name or "Uploaded file"
+        documents.append((filename, contents, filename.lower().endswith(".pdf")))
 
     directory = Path(app.config["UPLOAD_FOLDER"]) / "citron"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -913,6 +914,7 @@ def _review_citron_upload():
             continue
 
         invoice["filename"] = filename
+        invoice["description"] = citron_service_description(invoice)
         with NamedTemporaryFile(dir=directory, prefix="review-", suffix=".pdf", delete=False) as stored:
             stored.write(contents)
         token = citron_review.dumps({"owner": owner, "file": Path(stored.name).name, "invoice": invoice})
@@ -934,6 +936,7 @@ def create_citron_invoice():
         return _render_citron(None, None, error="This review expired. Upload the Citron invoice again.", status=400)
 
     invoice = review["invoice"].copy()
+    invoice["description"] = citron_service_description(invoice)
     settings = _citron_settings()
     if not settings:
         return _render_citron(invoice, token, error="Configure the Citron sandbox before creating invoices.", status=503)

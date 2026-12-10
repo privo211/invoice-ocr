@@ -35,6 +35,8 @@ def invoice_pdf(total="123.06", line_amount="108.90", number="INV12345"):
 class Sandbox:
     def __init__(self):
         self.invoices = {}
+        self.lines = {}
+        self.dimensions = {}
         self.attachments = {}
         self.pdfs = {}
         self.invoice = None
@@ -45,6 +47,8 @@ class Sandbox:
         self.fail_creation = False
         self.creation_rejection = None
         self.location_available = True
+        self.default_line = None
+        self.fail_vendor_dimension = False
 
     def request(self, method, url, **kwargs):
         assert "/Sandbox-Citron/api/v2.0/" in url
@@ -68,31 +72,75 @@ class Sandbox:
             if self.creation_rejection:
                 status, code = self.creation_rejection
                 return self.response(status, {"error": {"code": code, "message": "Private error detail"}})
-            line, = data["purchaseInvoiceLines"]
-            assert line["locationId"] == LOCATION_ID
-            tax = 14.16 if line.get("taxCode") == "SUPPLIES" else 0
+            assert "purchaseInvoiceLines" not in data
             invoice_id = str(uuid4())
             self.invoice = self.invoices[invoice_id] = {
                 "vendorInvoiceNumber": data["vendorInvoiceNumber"],
                 "number": f"PI-{100 + len(self.invoices)}", "id": invoice_id,
                 "status": "Draft", "invoiceDate": data["invoiceDate"],
-                "dueDate": data["dueDate"], "totalAmountExcludingTax": 108.90,
-                "totalTaxAmount": tax, "totalAmountIncludingTax": round(108.90 + tax, 2),
+                "dueDate": data["dueDate"], "totalAmountExcludingTax": 0,
+                "totalTaxAmount": 0, "totalAmountIncludingTax": 0,
             }
+            self.lines[invoice_id] = []
+            if self.default_line:
+                line_id = str(uuid4())
+                self.lines[invoice_id].append({"id": line_id, "@odata.etag": 'W/"line"', **self.default_line})
+                self.dimensions[line_id] = {
+                    "DEPARTMENT": {"code": "DEPARTMENT", "valueCode": "ADM-GEN", "id": str(uuid4())},
+                    "VENDOR": {"code": "VENDOR", "valueCode": "SERVICE", "id": str(uuid4()), "@odata.etag": 'W/"vendor"'},
+                }
             return self.response(201, self.invoice)
+        line_path = re.fullmatch(r"purchaseInvoices\(([^)]+)\)/purchaseInvoiceLines(?:\(([^)]+)\))?", endpoint)
+        if line_path:
+            invoice_id, line_id = line_path.groups()
+            lines = self.lines[invoice_id]
+            if method == "GET":
+                return self.response(200, {"value": lines})
+            assert data["locationId"] == LOCATION_ID and data["taxCode"] == "SUPPLIES"
+            if method == "POST":
+                assert not lines and data["sequence"] == 10000
+                line_id = str(uuid4())
+                line = {"id": line_id, **data}
+                lines.append(line)
+                self.dimensions[line_id] = {}
+            else:
+                assert method == "PATCH" and kwargs["headers"] == {"If-Match": 'W/"line"'}
+                line, = lines
+                assert line["id"] == line_id
+                line.update(data)
+            self.invoices[invoice_id].update(totalAmountExcludingTax=108.90, totalTaxAmount=14.16, totalAmountIncludingTax=123.06)
+            return self.response(201 if method == "POST" else 200, line)
+        dimension_path = re.fullmatch(r"purchaseInvoiceLines\(([^)]+)\)/dimensionSetLines(?:\(([^)]+)\))?", endpoint)
+        if dimension_path:
+            line_id, dimension_id = dimension_path.groups()
+            dimensions = self.dimensions[line_id]
+            if method == "GET":
+                return self.response(200, {"value": list(dimensions.values())})
+            if self.fail_vendor_dimension and data["valueCode"] == "SUPPLIES":
+                return self.response(500, {})
+            if method == "POST":
+                assert data["code"] not in dimensions
+                dimension = dimensions[data["code"]] = {"id": str(uuid4()), **data}
+            else:
+                assert method == "PATCH" and kwargs["headers"] == {"If-Match": 'W/"vendor"'}
+                dimension = dimensions["VENDOR"]
+                assert dimension["id"] == dimension_id
+                dimension.update(data)
+            return self.response(201 if method == "POST" else 200, dimension)
         invoice_path = re.fullmatch(r"purchaseInvoices\(([^)]+)\)(/documentAttachments)?", endpoint)
         if method == "GET" and invoice_path:
             invoice_id, related = invoice_path.groups()
             if not related:
-                assert kwargs["params"] == {"$expand": "purchaseInvoiceLines"}
-                return self.response(200, {**self.invoices[invoice_id], "purchaseInvoiceLines": [{"id": str(uuid4())}]})
-            filename = f"Citron-{self.invoices[invoice_id]['vendorInvoiceNumber']}.pdf"
-            assert kwargs["params"] == {"$filter": f"fileName eq '{filename}'"}
-            return self.response(200, {"value": [row for row in self.attachments.values() if row["parentId"] == invoice_id]})
+                return self.response(200, self.invoices[invoice_id])
+            match = re.fullmatch(r"fileName eq '((?:[^']|'')+)'", kwargs["params"]["$filter"])
+            assert match
+            filename = match[1].replace("''", "'")
+            return self.response(200, {"value": [row for row in self.attachments.values()
+                                                  if row["parentId"] == invoice_id and row["fileName"] == filename]})
         if method == "POST" and endpoint == "documentAttachments":
             invoice_id = data["parentId"]
             assert data["parentType"] == "Purchase Invoice"
-            assert data["fileName"] == f"Citron-{self.invoices[invoice_id]['vendorInvoiceNumber']}.pdf"
+            assert data["fileName"].lower().endswith(".pdf")
             assert all(row["parentId"] != invoice_id for row in self.attachments.values())
             attachment_id = str(uuid4())
             self.attachment = self.attachments[attachment_id] = {**data, "id": attachment_id, "byteSize": 0}
@@ -130,12 +178,13 @@ def pilot(app_module, monkeypatch, tmp_path):
     return _authenticated_client(app_module, monkeypatch), sandbox
 
 
-def review(client, pdf):
-    response = client.post("/", data={"vendor": "citron", "pdfs": (BytesIO(pdf), "citron.pdf")})
+def review(client, pdf, filename="citron.pdf"):
+    response = client.post("/", data={"vendor": "citron", "pdfs": (BytesIO(pdf), filename)})
     assert response.status_code == 200
     html = response.get_data(as_text=True)
     assert "INV12345" in html and "$123.06" in html
     assert "$18.15" in html
+    assert "Citron - Hygiene Disposal Service 12/01/2026 to 12/31/2026" in html
     assert 'class="table table-bordered table-hover align-middle"' in html
     assert 'class="btn btn-success create-invoice-btn">Create Purchase Invoice</button>' in html
     assert "Demo Canada" not in html
@@ -148,7 +197,8 @@ def test_create_draft_and_resubmit_same_invoice(pilot, caplog):
     client, sandbox = pilot
     pdf = invoice_pdf()
     assert 'value="citron"' in client.get("/").get_data(as_text=True)
-    token = review(client, pdf)
+    filename = "Citron's facture – décembre.PDF"
+    token = review(client, pdf, filename)
     assert not sandbox.create_calls
     response = client.post("/citron/create-draft", data={"review_token": token, "due_date": "2027-01-04"})
     assert response.status_code == 200
@@ -158,19 +208,69 @@ def test_create_draft_and_resubmit_same_invoice(pilot, caplog):
     assert "alert-success" not in html and "alert-warning" not in html
     assert "simulated" not in html.lower() and "preview" not in html.lower()
     assert "could not be matched to the review" not in caplog.text
-    assert sandbox.pdf == pdf
+    assert sandbox.pdf == pdf and sandbox.attachment["fileName"] == filename
     assert sandbox.create_calls == [{
         "vendorNumber": "12444", "vendorInvoiceNumber": "INV12345", "invoiceDate": "2026-12-01",
         "dueDate": "2027-01-04", "pricesIncludeTax": False,
-        "purchaseInvoiceLines": [{"lineType": "Account", "lineObjectNumber": "608300", "quantity": 6,
-                                  "locationId": LOCATION_ID, "taxCode": "SUPPLIES",
-                                  "unitCost": 18.15, "description": "Citron Hygiene service 2026-12-01 to 2026-12-31"}],
     }]
+    line, = sandbox.lines[sandbox.invoice["id"]]
+    assert {key: value for key, value in line.items() if key != "id"} == {
+        "sequence": 10000, "lineType": "Account", "lineObjectNumber": "608300", "quantity": 6,
+        "locationId": LOCATION_ID, "taxCode": "SUPPLIES", "unitCost": 18.15, "discountPercent": 0,
+        "description": "Citron - Hygiene Disposal Service 12/01/2026 to 12/31/2026",
+    }
+    assert {key: row["valueCode"] for key, row in sandbox.dimensions[line["id"]].items()} == {
+        "DEPARTMENT": "ADM-GEN", "VENDOR": "SUPPLIES",
+    }
     sandbox.invoice["status"] = "Paid"
     token = review(client, pdf)
     response = client.post("/citron/create-draft", data={"review_token": token})
     assert "Invoice Already Exists" in response.get_data(as_text=True)
     assert len(sandbox.create_calls) == 1
+
+
+def test_recurring_line_is_reused_and_partial_dimension_update_can_retry(pilot):
+    client, sandbox = pilot
+    sandbox.default_line = {"lineType": "Account", "lineObjectNumber": "608300", "description": "Building - Cleaning",
+                            "unitCost": 0, "quantity": 1, "amountExcludingTax": 0}
+    sandbox.fail_vendor_dimension = True
+    token = review(client, invoice_pdf())
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 502 and "setting line dimension VENDOR" in response.get_data(as_text=True)
+    line, = sandbox.lines[sandbox.invoice["id"]]
+    assert line["description"] == "Citron - Hygiene Disposal Service 12/01/2026 to 12/31/2026"
+    assert not sandbox.attachments
+
+    sandbox.fail_vendor_dimension = False
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 200
+    assert len(sandbox.invoices) == len(sandbox.lines[sandbox.invoice["id"]]) == 1
+    assert sandbox.dimensions[line["id"]]["VENDOR"]["valueCode"] == "SUPPLIES"
+
+
+def test_unexpected_line_is_left_for_review(pilot):
+    client, sandbox = pilot
+    sandbox.default_line = {"lineType": "Account", "lineObjectNumber": "608300", "description": "Existing charge",
+                            "unitCost": 18.15, "quantity": 1, "amountExcludingTax": 18.15}
+    token = review(client, invoice_pdf())
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 502 and "does not match this Citron invoice" in response.get_data(as_text=True)
+    line, = sandbox.lines[sandbox.invoice["id"]]
+    assert line["description"] == "Existing charge" and not sandbox.attachments
+
+
+def test_old_attachment_is_recognized_on_retry(pilot, tmp_path):
+    client, sandbox = pilot
+    pdf = invoice_pdf()
+    token = review(client, pdf)
+    assert client.post("/citron/create-draft", data={"review_token": token}).status_code == 200
+    state, = (tmp_path / "citron").glob("*.state")
+    state.write_text(sandbox.invoice["id"], encoding="ascii")
+    sandbox.attachment["fileName"] = "Citron-INV12345.pdf"
+
+    token = review(client, pdf, "December invoice.pdf")
+    assert client.post("/citron/create-draft", data={"review_token": token}).status_code == 200
+    assert len(sandbox.attachments) == 1 and sandbox.pdf == pdf
 
 
 def test_attachment_retry_keeps_the_same_draft(pilot, caplog):
