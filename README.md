@@ -273,20 +273,20 @@ The pilot uses the existing `BC_ENV` and `BC_COMPANY` settings. The vendor
 appears in the Invoice Processor when the company is set and the environment
 name begins with `Sandbox`. The Canadian vendor `12444` and G/L account `608300`
 are set in `vendor_extractors/citron.py`. The signed-in user needs permission to
-read and create purchase invoice drafts and document attachments in that sandbox.
+read and create purchase invoices and document attachments in that sandbox.
 Check the vendor and G/L defaults for dimensions and HST during the first run.
 
 Select **Citron Hygiene (SANDBOX)** and upload one or more invoice PDFs, up to
 25 MB total. Review the dates and totals on each card, then select **Create
-Draft Invoice** on the card you want to submit. The pre-tax amount goes on one G/L
+Purchase Invoice** on the card you want to submit. The pre-tax amount goes on one G/L
 line for the service period. When one service line reconciles to the subtotal,
 the pilot preserves the PDF quantity and unit price. The result gives the BC
-draft number and flags discrepancies against the review. Review, post, and pay
+invoice number and flags discrepancies against the review. Review, post, and pay
 through the usual BC flow.
 
 Keep the `uploads/citron` directory private and shared by the app's workers on
 the same host. A review expires after eight hours. New Citron uploads clean up
-expired PDFs. If a draft creation timed out and BC has no matching invoice,
+expired PDFs. If invoice creation timed out and BC has no matching invoice,
 reconcile the original request before clearing the matching
 `<scope>-<invoice-number>.state` file whose contents are `pending`. This lets the
 user retry without risking a second invoice while the first request is still

@@ -10,7 +10,7 @@ document.addEventListener('submit', async (event) => {
   const label = button.textContent;
   feedback.hidden = true;
   button.disabled = true;
-  button.textContent = 'Creating draft…';
+  button.textContent = 'Creating invoice…';
   form.setAttribute('aria-busy', 'true');
 
   try {
@@ -21,7 +21,7 @@ document.addEventListener('submit', async (event) => {
     card.replaceWith(updatedCard);
     updatedCard.querySelector('[data-citron-feedback]')?.focus();
   } catch {
-    feedback.textContent = 'Could not confirm this draft. Check your connection and sign-in, then retry this invoice.';
+    feedback.textContent = 'Could not confirm this invoice. Check your connection and sign-in, then retry.';
     feedback.hidden = false;
     feedback.focus();
   } finally {

@@ -280,6 +280,18 @@ def build_msal_app(cache=None) -> msal.ConfidentialClientApplication:
         token_cache=cache,
     )
 
+
+def refresh_bc_user_token():
+    cache = load_cache()
+    msal_app = build_msal_app(cache)
+    accounts = msal_app.get_accounts()
+    if accounts:
+        result = msal_app.acquire_token_silent(scopes=SCOPE_BC, account=accounts[0])
+        if result and "access_token" in result:
+            session["user_token"] = result["access_token"]
+            save_cache(cache)
+    return session.get("user_token")
+
 # Timing decorators
 def timed_func(label: str):
     def decorator(fn):
@@ -924,7 +936,7 @@ def create_citron_invoice():
     invoice = review["invoice"].copy()
     settings = _citron_settings()
     if not settings:
-        return _render_citron(invoice, token, error="Configure the Citron sandbox before creating drafts.", status=503)
+        return _render_citron(invoice, token, error="Configure the Citron sandbox before creating invoices.", status=503)
 
     for field in ("invoice_date", "due_date"):
         invoice[field] = request.form.get(field, invoice[field])
@@ -941,12 +953,15 @@ def create_citron_invoice():
     if not pdf_path.is_file():
         return _render_citron(None, None, error="This review expired. Upload the Citron invoice again.", status=400)
     try:
-        result = create_citron_draft(BC_TENANT, session["user_token"], settings, invoice, pdf_path)
+        access_token = refresh_bc_user_token()
+        if not access_token:
+            return _render_citron(invoice, token, error="Sign out of DocFlow, then sign in again before creating the invoice.", status=401)
+        result = create_citron_draft(BC_TENANT, access_token, settings, invoice, pdf_path)
     except CitronDraftError as exc:
         return _render_citron(invoice, token, error=str(exc), status=502)
     except (requests.RequestException, OSError, ValueError, KeyError, TypeError):
         app.logger.warning("Could not confirm the Citron draft or attachment for invoice %s", invoice["number"])
-        return _render_citron(invoice, token, error="Could not confirm the draft or attachment. Retry to check Business Central before another draft is created.", status=502)
+        return _render_citron(invoice, token, error="Could not confirm the invoice or attachment. Retry to check Business Central for the existing invoice.", status=502)
     return _render_citron(invoice, token, result=result)
 
 
@@ -1327,19 +1342,7 @@ def create_purchase_invoice():
 
     bc_env = bc_target["environment"]
     bc_company = bc_target["company"]
-    token = session.get("user_token")
-
-    # 1. Refresh Token
-    cache = load_cache()
-    msal_app = build_msal_app(cache)
-    accounts = msal_app.get_accounts()
-    if accounts:
-        result = msal_app.acquire_token_silent(scopes=SCOPE_BC, account=accounts[0])
-        if result and "access_token" in result:
-            token = result["access_token"]
-            session["user_token"] = token
-            save_cache(cache)
-    
+    token = refresh_bc_user_token()
     if not token:
         return jsonify({"message": "Authentication token missing"}), 401
 

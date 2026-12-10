@@ -30,15 +30,15 @@
               {% if result.existing %}
                 Invoice <strong>{{ result.number }}</strong> already exists in Business Central.
               {% else %}
-                Draft <strong>{{ result.number }}</strong> is in Business Central with the source PDF attached.
+                Invoice <strong>{{ result.number }}</strong> is in Business Central with the source PDF attached.
               {% endif %}
             </p>
             {% if not result.existing and not result.matches_review %}
-              <p class="alert alert-warning" role="alert">Business Central’s totals or dates could not be matched to this review. Check the draft against the PDF before posting.</p>
+              <p class="alert alert-warning" role="alert">Business Central’s totals or dates could not be matched to this review. Check the invoice against the PDF before posting.</p>
             {% endif %}
           {% endif %}
           {% if invoice %}
-            <form method="post" action="{{ url_for('create_citron_invoice') }}" aria-label="Draft for invoice {{ invoice.number }}" data-citron-form>
+            <form method="post" action="{{ url_for('create_citron_invoice') }}" aria-label="Purchase invoice {{ invoice.number }}" data-citron-form>
               <input type="hidden" name="review_token" value="{{ card.review_token or '' }}">
               <div class="row g-3 align-items-center mb-3">
                 <div class="col-sm-6 col-xl-3">
@@ -105,7 +105,7 @@
               {% if not result and settings %}
                 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
                   <p class="site-field-hint mb-0">{{ settings.company }}</p>
-                  <button type="submit" class="btn btn-success ms-auto create-invoice-btn">Create Draft Invoice</button>
+                  <button type="submit" class="btn btn-success ms-auto create-invoice-btn">Create Purchase Invoice</button>
                 </div>
               {% elif not settings %}
                 <p class="alert alert-warning mb-0">Citron invoice processing is unavailable. Contact your administrator.</p>
