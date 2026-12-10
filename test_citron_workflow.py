@@ -35,6 +35,9 @@ def invoice_pdf(total="123.06", line_amount="108.90", number="INV12345"):
 class Sandbox:
     def __init__(self):
         self.invoices = {}
+        self.header_locations = {}
+        self.header_location_patches = []
+        self.default_header_location = None
         self.posted_invoices = []
         self.invoice_count = 0
         self.lines = {}
@@ -57,7 +60,7 @@ class Sandbox:
         self.posted_invoices.append(self.invoices.pop(self.invoice["id"]))
 
     def purchase_api(self, method, endpoint, **kwargs):
-        data = kwargs["json"]
+        data = kwargs.get("json")
         if endpoint == "PurchaseHeaders" and method == "POST":
             self.create_calls.append(data)
             if self.fail_creation:
@@ -66,7 +69,9 @@ class Sandbox:
                 status, code = self.creation_rejection
                 return self.response(status, {"error": {"code": code, "message": "Private error detail"}})
             assert data["Document_Type"] == "Invoice" and data["Vendor_Name"] == "Citron Hygiene Canada Inc."
+            assert data["Location_Code"] == "THOROLD"
             invoice_id = str(uuid4())
+            self.header_locations[invoice_id] = self.default_header_location or data["Location_Code"]
             self.invoice_count += 1
             self.invoice = self.invoices[invoice_id] = {
                 "vendorNumber": "12444", "vendorInvoiceNumber": data["Vendor_Invoice_No"],
@@ -83,11 +88,26 @@ class Sandbox:
                     "DEPARTMENT": {"code": "DEPARTMENT", "valueCode": "ADM-GEN", "id": str(uuid4())},
                     "VENDOR": {"code": "VENDOR", "valueCode": "SERVICE", "id": str(uuid4()), "@odata.etag": 'W/"vendor"'},
                 }
-            return self.response(201, {"SystemId": invoice_id, "No": self.invoice["number"]})
+            return self.response(201, {"SystemId": invoice_id, "No": self.invoice["number"],
+                                       "Location_Code": self.header_locations[invoice_id]})
+        header_key = re.fullmatch(r"PurchaseHeaders\(SystemId=([^,]+),Document_Type='Invoice',No='([^']+)'\)", endpoint)
+        if header_key:
+            invoice_id, number = header_key.groups()
+            invoice = self.invoices[invoice_id]
+            assert invoice["number"] == number
+            if method == "PATCH":
+                assert kwargs["headers"] == {"If-Match": 'W/"purchase-header"'}
+                self.header_location_patches.append(data)
+                self.header_locations[invoice_id] = data["Location_Code"]
+                invoice["@odata.etag"] = 'W/"header-location-updated"'
+                return self.response(204, {})
+            assert method == "GET"
+            return self.response(200, {"Location_Code": self.header_locations[invoice_id], "@odata.etag": 'W/"purchase-header"'})
         if endpoint == "PurchaseLines" and method == "POST":
             assert data["Document_Type"] == "Invoice" and data["Type"] == "G/L Account" and data["Line_No"] == 10000
             invoice_id, = (key for key, invoice in self.invoices.items() if invoice["number"] == data["Document_No"])
             assert not self.lines[invoice_id]
+            assert self.header_locations[invoice_id] == "THOROLD"
             line_id = str(uuid4())
             self.lines[invoice_id].append({
                 "id": line_id, "sequence": data["Line_No"], "lineType": "Account", "lineObjectNumber": data["No"],
@@ -150,7 +170,7 @@ class Sandbox:
             if not related:
                 invoice = self.invoices.get(invoice_id)
                 if method == "PATCH":
-                    assert kwargs["headers"] == {"If-Match": 'W/"header"'}
+                    assert kwargs["headers"] == {"If-Match": invoice["@odata.etag"]}
                     invoice.update(data)
                 return self.response(200, invoice) if invoice else self.response(404, {})
             assert method == "GET"
@@ -234,8 +254,10 @@ def test_create_invoice_and_retry_same_upload(pilot, caplog):
     assert sandbox.pdf == pdf and sandbox.attachment["fileName"] == filename
     assert sandbox.create_calls == [{
         "Document_Type": "Invoice", "Vendor_Name": "Citron Hygiene Canada Inc.",
-        "Vendor_Invoice_No": "INV12345", "Document_Date": "2026-12-01",
+        "Vendor_Invoice_No": "INV12345", "Document_Date": "2026-12-01", "Location_Code": "THOROLD",
     }]
+    assert sandbox.header_locations[sandbox.invoice["id"]] == "THOROLD"
+    assert not sandbox.header_location_patches
     line, = sandbox.lines[sandbox.invoice["id"]]
     assert sandbox.invoice["invoiceDate"] == "2026-12-01" and sandbox.invoice["dueDate"] == "2027-01-04"
     assert sandbox.invoice["pricesIncludeTax"] is False
@@ -251,6 +273,19 @@ def test_create_invoice_and_retry_same_upload(pilot, caplog):
     html = response.get_data(as_text=True)
     assert "Invoice Ready" in html and "BC Purchase Invoice #: PI-100" in html
     assert len(sandbox.create_calls) == len(sandbox.attachments) == 1
+
+
+def test_corrects_header_location_if_business_central_restores_its_default(pilot):
+    client, sandbox = pilot
+    sandbox.default_header_location = "MFX BUF"
+    token = review(client, invoice_pdf())
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 200
+    invoice_id = sandbox.invoice["id"]
+    assert sandbox.header_locations[invoice_id] == "THOROLD"
+    assert sandbox.header_location_patches == [{"Location_Code": "THOROLD"}]
+    line, = sandbox.lines[invoice_id]
+    assert line["locationId"] == LOCATION_ID
 
 
 def test_reuploads_create_new_invoices_with_open_and_posted_matches(pilot):

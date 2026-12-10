@@ -165,12 +165,29 @@ def _apply_invoice_dates(call, draft, invoice):
              headers={"If-Match": draft["@odata.etag"]}, json=changes)
 
 
+def _ensure_header_location(call, draft, header):
+    if header and header.get("Location_Code") == CITRON_LOCATION_CODE:
+        return draft
+    draft_id = UUID(draft["id"])
+    endpoint = f"PurchaseHeaders(SystemId={draft_id},Document_Type='Invoice',No={_quoted(draft['number'])})"
+    header = call("GET", endpoint, api_version=PURCHASE_INVOICE_API, operation="checking the invoice header location").json()
+    if header["Location_Code"] == CITRON_LOCATION_CODE:
+        return draft
+    call("PATCH", endpoint, api_version=PURCHASE_INVOICE_API, operation="setting the invoice header location",
+         headers={"If-Match": header["@odata.etag"]}, json={"Location_Code": CITRON_LOCATION_CODE})
+    final_header = call("GET", endpoint, api_version=PURCHASE_INVOICE_API, operation="verifying the invoice header location").json()
+    if final_header["Location_Code"] != CITRON_LOCATION_CODE:
+        raise CitronDraftError(f"Business Central did not set the invoice header location to {CITRON_LOCATION_CODE}.")
+    # Changing the header location invalidates the standard invoice's ETag.
+    return call("GET", f"purchaseInvoices({draft_id})", operation="refreshing the invoice header").json()
+
+
 def _ensure_draft(call, settings, invoice, source, state_path):
     state = state_path.read_text(encoding="ascii").strip() if state_path.exists() else ""
     vendor_no = settings["vendor_no"]
     created_now = not state
     location_id = None
-    header_no = None
+    header = None
     if created_now:
         location_id = _location_id(call)
         vendors = call("GET", "vendors", operation="checking the Citron vendor name", params={
@@ -179,14 +196,15 @@ def _ensure_draft(call, settings, invoice, source, state_path):
         if len(vendors) != 1 or vendors[0]["number"] != vendor_no:
             raise CitronDraftError(f"The sandbox vendor name does not uniquely match Citron vendor {vendor_no}.")
         _write_state(state_path, "pending")
+        payload = purchase_header_payload(CITRON_VENDOR_NAME, invoice["number"], invoice["invoice_date"])
+        payload["Location_Code"] = CITRON_LOCATION_CODE
         response = call("POST", "PurchaseHeaders", api_version=PURCHASE_INVOICE_API, operation=None,
-                        json=purchase_header_payload(CITRON_VENDOR_NAME, invoice["number"], invoice["invoice_date"]))
+                        json=payload)
         # A rejected request can be retried on this card. Unconfirmed writes stay with this upload.
         if response.status_code in (400, 401, 403, 404, 409, 422, 429):
             state_path.unlink()
         header = _check_response(response, "creating the invoice").json()
         draft_id = UUID(header["SystemId"])
-        header_no = header["No"]
         stage = "lines"
         _write_state(state_path, f"{stage}:{draft_id}")
     else:
@@ -197,7 +215,7 @@ def _ensure_draft(call, settings, invoice, source, state_path):
 
     draft = call("GET", f"purchaseInvoices({draft_id})", operation="checking this submission").json()
     if (draft["vendorNumber"] != vendor_no or draft["vendorInvoiceNumber"] != invoice["number"]
-            or (header_no is not None and draft["number"] != header_no)):
+            or (header and draft["number"] != header["No"])):
         raise CitronDraftError(f"Business Central returned unexpected details for invoice {draft['number']}. Review the record or upload the PDF again.")
     if draft.get("status") != "Draft":
         raise CitronDraftError(f"Invoice {draft['number']} is no longer editable. Upload the PDF again to create another invoice.")
@@ -205,6 +223,7 @@ def _ensure_draft(call, settings, invoice, source, state_path):
         return {"number": draft["number"], "resumed": True}
     if stage == "lines":
         try:
+            draft = _ensure_header_location(call, draft, header)
             _apply_invoice_dates(call, draft, invoice)
             _ensure_service_line(call, draft, settings["account_no"], invoice, location_id or _location_id(call))
         except CitronDraftError as exc:
