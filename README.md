@@ -280,8 +280,8 @@ Select **Citron Hygiene (SANDBOX)** and upload one or more invoice PDFs, up to
 25 MB total. Review the dates and totals on each card, then select **Create
 Purchase Invoice** on the card you want to submit. The pre-tax amount goes on one G/L
 line for the service period. When one service line reconciles to the subtotal,
-the pilot preserves the PDF quantity and unit price. The result gives the BC
-invoice number and flags discrepancies against the review. Review, post, and pay
+the pilot preserves the PDF quantity and unit price. The result shows the BC
+invoice number. DocFlow logs discrepancies in totals or dates. Review, post, and pay
 through the usual BC flow.
 
 Keep the `uploads/citron` directory private and shared by the app's workers on

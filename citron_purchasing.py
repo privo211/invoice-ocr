@@ -11,6 +11,9 @@ from uuid import UUID
 import requests
 
 
+logger = logging.getLogger(__name__)
+
+
 class CitronDraftError(Exception):
     """A problem the pilot can explain without exposing credentials or API payloads."""
 
@@ -30,7 +33,7 @@ def _check_response(response, operation):
         code = None
     if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,79}", code):
         code = "unknown"
-    logging.getLogger(__name__).warning(
+    logger.warning(
         "Citron Business Central request failed while %s (HTTP %s, code %s)", operation, status, code,
     )
 
@@ -129,7 +132,12 @@ def _ensure_draft(call, settings, invoice, pdf_path, state_path):
     except (KeyError, InvalidOperation):
         amounts_match = False
     dates_match = draft.get("invoiceDate") == invoice["invoice_date"] and draft.get("dueDate") == invoice["due_date"]
-    return {"number": draft["number"], "existing": False, "matches_review": amounts_match and dates_match}
+    if not (amounts_match and dates_match):
+        logger.warning(
+            "Citron invoice %s could not be matched to the review (totals match: %s, dates match: %s)",
+            draft["number"], amounts_match, dates_match,
+        )
+    return {"number": draft["number"], "existing": False}
 
 
 def create_citron_draft(tenant, token, settings, invoice, pdf_path):

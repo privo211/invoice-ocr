@@ -128,7 +128,8 @@ def review(client, pdf):
     assert "INV12345" in html and "$123.06" in html
     assert "$18.15" in html
     assert 'class="table table-bordered table-hover align-middle"' in html
-    assert 'class="btn btn-success ms-auto create-invoice-btn">Create Purchase Invoice</button>' in html
+    assert 'class="btn btn-success create-invoice-btn">Create Purchase Invoice</button>' in html
+    assert "Demo Canada" not in html
     assert 'aria-label="Purchase invoice INV12345"' in html
     assert 'name="invoice_date" class="form-control" type="date" value="2026-12-01"' in html
     return re.search(r'name="review_token" value="([^"]+)"', html)[1]
@@ -143,7 +144,9 @@ def test_create_draft_and_resubmit_same_invoice(pilot):
     response = client.post("/citron/create-draft", data={"review_token": token, "due_date": "2027-01-04"})
     assert response.status_code == 200
     html = response.get_data(as_text=True)
-    assert "Invoice <strong>PI-100</strong>" in html and "with the source PDF attached" in html
+    assert "BC Purchase Invoice #: PI-100" in html
+    assert 'class="btn btn-secondary" disabled>Invoice Created</button>' in html
+    assert "alert-success" not in html and "alert-warning" not in html
     assert "simulated" not in html.lower() and "preview" not in html.lower()
     assert sandbox.pdf == pdf
     assert sandbox.create_calls == [{
@@ -155,11 +158,11 @@ def test_create_draft_and_resubmit_same_invoice(pilot):
     sandbox.invoice["status"] = "Paid"
     token = review(client, pdf)
     response = client.post("/citron/create-draft", data={"review_token": token})
-    assert "already exists" in response.get_data(as_text=True)
+    assert "Invoice Already Exists" in response.get_data(as_text=True)
     assert len(sandbox.create_calls) == 1
 
 
-def test_attachment_retry_keeps_the_same_draft(pilot):
+def test_attachment_retry_keeps_the_same_draft(pilot, caplog):
     client, sandbox = pilot
     pdf = invoice_pdf()
     token = review(client, pdf)
@@ -172,7 +175,9 @@ def test_attachment_retry_keeps_the_same_draft(pilot):
     sandbox.invoice["totalAmountIncludingTax"] = 108.90
     response = client.post("/citron/create-draft", data={"review_token": token})
     assert response.status_code == 200
-    assert "Check the invoice against the PDF before posting" in response.get_data(as_text=True)
+    html = response.get_data(as_text=True)
+    assert "BC Purchase Invoice #: PI-100" in html and "alert-warning" not in html
+    assert "totals match: False" in caplog.text
     assert sandbox.pdf == pdf and len(sandbox.create_calls) == 1
 
 
