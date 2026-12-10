@@ -52,7 +52,7 @@ class Sandbox:
             return self.response(200, {"value": [{"id": COMPANY_ID}]})
         endpoint = url.split(f"companies({COMPANY_ID})/", 1)[1]
         if method == "GET" and endpoint == "purchaseInvoices":
-            found = re.fullmatch(r"vendorNumber eq 'V100' and vendorInvoiceNumber eq '(INV\d+)'", kwargs["params"]["$filter"])
+            found = re.fullmatch(r"vendorNumber eq '12444' and vendorInvoiceNumber eq '(INV\d+)'", kwargs["params"]["$filter"])
             assert found
             return self.response(200, {"value": [row for row in self.invoices.values() if row["vendorInvoiceNumber"] == found[1]]})
         if method == "POST" and endpoint == "purchaseInvoices":
@@ -104,10 +104,8 @@ class Sandbox:
 
 @pytest.fixture
 def pilot(app_module, monkeypatch, tmp_path):
-    monkeypatch.setenv("CITRON_BC_ENV", "Sandbox-Citron")
-    monkeypatch.setenv("CITRON_BC_COMPANY", "Demo Canada")
-    monkeypatch.setenv("CITRON_VENDOR_NO", "V100")
-    monkeypatch.setenv("CITRON_GL_ACCOUNT_NO", "6000")
+    monkeypatch.setattr(app_module, "BC_ENV_DEFAULT", "Sandbox-Citron")
+    monkeypatch.setattr(app_module, "BC_COMPANY", "Demo%20Canada")
     app_module.app.config["UPLOAD_FOLDER"] = tmp_path
     sandbox = Sandbox()
     monkeypatch.setattr(requests.Session, "request", lambda _session, *a, **kw: sandbox.request(*a, **kw))
@@ -139,9 +137,9 @@ def test_create_draft_and_resubmit_same_invoice(pilot):
     assert "simulated" not in html.lower() and "preview" not in html.lower()
     assert sandbox.pdf == pdf
     assert sandbox.create_calls == [{
-        "vendorNumber": "V100", "vendorInvoiceNumber": "INV12345", "invoiceDate": "2026-12-01",
+        "vendorNumber": "12444", "vendorInvoiceNumber": "INV12345", "invoiceDate": "2026-12-01",
         "dueDate": "2027-01-04", "pricesIncludeTax": False,
-        "purchaseInvoiceLines": [{"lineType": "Account", "lineObjectNumber": "6000", "quantity": 6,
+        "purchaseInvoiceLines": [{"lineType": "Account", "lineObjectNumber": "608300", "quantity": 6,
                                   "unitCost": 18.15, "description": "Citron Hygiene service 2026-12-01 to 2026-12-31"}],
     }]
     sandbox.invoice["status"] = "Paid"
@@ -179,12 +177,12 @@ def test_uncertain_invoice_creation_is_not_reposted(pilot):
     assert len(sandbox.create_calls) == 1
 
 
-def test_invalid_pdf_or_production_configuration_cannot_create(pilot, monkeypatch):
+def test_invalid_pdf_or_production_configuration_cannot_create(pilot, app_module, monkeypatch):
     client, sandbox = pilot
     response = client.post("/", data={"vendor": "citron", "pdfs": (BytesIO(invoice_pdf("123.99")), "citron.pdf")})
     assert response.status_code == 400
     token = review(client, invoice_pdf())
-    monkeypatch.setenv("CITRON_BC_ENV", "Production")
+    monkeypatch.setattr(app_module, "BC_ENV_DEFAULT", "Production")
     assert 'value="citron"' not in client.get("/").get_data(as_text=True)
     assert client.post("/", data={"vendor": "citron", "pdfs": (BytesIO(invoice_pdf()), "citron.pdf")}).status_code == 503
     assert client.post("/citron/create-draft", data={"review_token": token}).status_code == 503

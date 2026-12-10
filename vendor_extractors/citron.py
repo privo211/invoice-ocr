@@ -7,6 +7,9 @@ import re
 import fitz
 
 
+CITRON_VENDOR_NO = "12444"
+CITRON_GL_ACCOUNT_NO = "608300"
+
 DATE = r"(\d{2}/\d{2}/\d{4})"
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 MONEY = rf"\$?[ \t]*({NUMBER}\.\d{{2}})"

@@ -123,10 +123,7 @@ def test_stats_maintenance_keeps_operation_and_result(offline_ui_app, monkeypatc
 
 
 def test_home_keeps_multipart_upload_fields_and_vendor_destinations(offline_ui_app, monkeypatch):
-    monkeypatch.setenv("CITRON_BC_ENV", "Sandbox-Citron")
-    monkeypatch.setenv("CITRON_BC_COMPANY", "Demo Canada")
-    monkeypatch.setenv("CITRON_VENDOR_NO", "V100")
-    monkeypatch.setenv("CITRON_GL_ACCOUNT_NO", "6000")
+    monkeypatch.setattr(offline_ui_app, "BC_ENV_DEFAULT", "Sandbox-Citron")
 
     class UploadParser(HTMLParser):
         def __init__(self):

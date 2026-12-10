@@ -269,20 +269,11 @@ Open [http://localhost:5001](http://localhost:5001).
 
 ### Citron Hygiene sandbox pilot
 
-Set these values in the existing application environment with the Canadian
-Citron vendor and G/L account approved for the pilot.
-
-```dotenv
-CITRON_BC_ENV=<sandbox-name>
-CITRON_BC_COMPANY=<sandbox-company-name>
-CITRON_VENDOR_NO=<citron-vendor-number>
-CITRON_GL_ACCOUNT_NO=<expense-g-l-account-number>
-```
-
-The vendor appears in the Invoice Processor when sandbox settings are complete.
-The pilot accepts sandbox names beginning with `Sandbox` and uses `BC_COMPANY`
-when `CITRON_BC_COMPANY` is omitted. The signed-in user needs permission to read
-and create purchase invoice drafts and document attachments in that sandbox.
+The pilot uses the existing `BC_ENV` and `BC_COMPANY` settings. The vendor
+appears in the Invoice Processor when the company is set and the environment
+name begins with `Sandbox`. The Canadian vendor `12444` and G/L account `608300`
+are set in `vendor_extractors/citron.py`. The signed-in user needs permission to
+read and create purchase invoice drafts and document attachments in that sandbox.
 Check the vendor and G/L defaults for dimensions and HST during the first run.
 
 Select **Citron Hygiene (SANDBOX)** and upload one or more invoice PDFs, up to

@@ -22,7 +22,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 from citron_purchasing import CitronDraftError, create_citron_draft
-from vendor_extractors.citron import extract_citron_invoice
+from vendor_extractors.citron import CITRON_GL_ACCOUNT_NO, CITRON_VENDOR_NO, extract_citron_invoice
 from vendor_extractors.sakata import load_package_descriptions, get_po_items
 from vendor_extractors.hm_clause import extract_hm_clause_data_from_bytes, find_best_hm_clause_package_description
 from vendor_extractors.kamterter import extract_kamterter_data_from_bytes
@@ -840,15 +840,16 @@ def fix_stats():
                            action_endpoint="logs", action_label="Back to Logs")
 
 def _citron_settings():
-    settings = {
-        "environment": os.environ.get("CITRON_BC_ENV", "").strip(),
-        "company": urllib.parse.unquote(os.environ.get("CITRON_BC_COMPANY", BC_COMPANY)).strip(),
-        "vendor_no": os.environ.get("CITRON_VENDOR_NO", "").strip(),
-        "account_no": os.environ.get("CITRON_GL_ACCOUNT_NO", "").strip(),
+    environment = BC_ENV_DEFAULT.strip()
+    company = urllib.parse.unquote(BC_COMPANY).strip()
+    if not company or not re.fullmatch(r"sandbox[\w-]*", environment, re.IGNORECASE):
+        return None
+    return {
+        "environment": environment,
+        "company": company,
+        "vendor_no": CITRON_VENDOR_NO,
+        "account_no": CITRON_GL_ACCOUNT_NO,
     }
-    if all(settings.values()) and re.fullmatch(r"sandbox[\w-]*", settings["environment"], re.IGNORECASE):
-        return settings
-    return None
 
 
 @app.context_processor
