@@ -1,0 +1,260 @@
+"""Exercise the Citron upload and draft workflow with no live network access."""
+
+from io import BytesIO
+import json
+import re
+from uuid import uuid4
+
+import fitz
+import pytest
+import requests
+
+from test_lot_creation_fields import app_module, _authenticated_client
+
+
+COMPANY_ID = "11111111-1111-1111-1111-111111111111"
+
+
+def invoice_pdf(total="123.06", line_amount="108.90", number="INV12345"):
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((60, 60), "\n".join([
+            "Citron Hygiene Canada Inc.", f"INVOICE: {number}", f"Invoice #: {number}",
+            "Invoice Date (dd/mm/yyyy): 01/12/2026    Due Date (dd/mm/yyyy): 31/12/2026",
+            "Invoice Period (dd/mm/yyyy): 01/12/2026 to 31/12/2026",
+            "Description        Quantity  Unit Price  Total Amount",
+            f"Hygiene Service    6         18.15       {line_amount}",
+            "Total before taxes                             $108.90",
+            "Invoice total before taxes                     108.90",
+            "GST/HST                   77452 1926 RT0001    14.16",
+            f"Total Invoice Amount                           ${total}",
+        ]))
+        return pdf.tobytes()
+
+
+class Sandbox:
+    def __init__(self):
+        self.invoices = {}
+        self.attachments = {}
+        self.pdfs = {}
+        self.invoice = None
+        self.attachment = None
+        self.pdf = None
+        self.create_calls = []
+        self.fail_attachment = False
+        self.fail_creation = False
+
+    def request(self, method, url, **kwargs):
+        assert "/Sandbox-Citron/api/v2.0/" in url
+        assert kwargs["allow_redirects"] is False
+        data = kwargs.get("json")
+        if method == "GET" and url.endswith("/companies"):
+            assert kwargs["params"] == {"$filter": "name eq 'Demo Canada'"}
+            return self.response(200, {"value": [{"id": COMPANY_ID}]})
+        endpoint = url.split(f"companies({COMPANY_ID})/", 1)[1]
+        if method == "GET" and endpoint == "purchaseInvoices":
+            found = re.fullmatch(r"vendorNumber eq 'V100' and vendorInvoiceNumber eq '(INV\d+)'", kwargs["params"]["$filter"])
+            assert found
+            return self.response(200, {"value": [row for row in self.invoices.values() if row["vendorInvoiceNumber"] == found[1]]})
+        if method == "POST" and endpoint == "purchaseInvoices":
+            self.create_calls.append(data)
+            if self.fail_creation:
+                raise requests.Timeout("Unconfirmed creation")
+            invoice_id = str(uuid4())
+            self.invoice = self.invoices[invoice_id] = {
+                "vendorInvoiceNumber": data["vendorInvoiceNumber"],
+                "number": f"DRAFT-{100 + len(self.invoices)}", "id": invoice_id,
+                "status": "Draft", "invoiceDate": data["invoiceDate"],
+                "dueDate": data["dueDate"], "totalAmountExcludingTax": 108.90,
+                "totalTaxAmount": 14.16, "totalAmountIncludingTax": 123.06,
+            }
+            return self.response(201, self.invoice)
+        invoice_path = re.fullmatch(r"purchaseInvoices\(([^)]+)\)(/documentAttachments)?", endpoint)
+        if method == "GET" and invoice_path:
+            invoice_id, related = invoice_path.groups()
+            if not related:
+                return self.response(200, self.invoices[invoice_id])
+            filename = f"Citron-{self.invoices[invoice_id]['vendorInvoiceNumber']}.pdf"
+            assert kwargs["params"] == {"$filter": f"fileName eq '{filename}'"}
+            return self.response(200, {"value": [row for row in self.attachments.values() if row["parentId"] == invoice_id]})
+        if method == "POST" and endpoint == "documentAttachments":
+            invoice_id = data["parentId"]
+            assert data["parentType"] == "Purchase Invoice"
+            assert data["fileName"] == f"Citron-{self.invoices[invoice_id]['vendorInvoiceNumber']}.pdf"
+            assert all(row["parentId"] != invoice_id for row in self.attachments.values())
+            attachment_id = str(uuid4())
+            self.attachment = self.attachments[attachment_id] = {**data, "id": attachment_id, "byteSize": 0}
+            return self.response(201, self.attachment)
+        attachment_path = re.fullmatch(r"documentAttachments\(([^)]+)\)/attachmentContent", endpoint)
+        if method == "PATCH" and attachment_path:
+            if self.fail_attachment:
+                return self.response(500, {})
+            attachment = self.attachments[attachment_path[1]]
+            self.pdf = self.pdfs[attachment["parentId"]] = kwargs["data"].read()
+            attachment["byteSize"] = len(self.pdf)
+            return self.response(204, {})
+        raise AssertionError(f"Unexpected sandbox request: {method} {url}")
+
+    @staticmethod
+    def response(status, body):
+        response = requests.Response()
+        response.status_code = status
+        response._content = json.dumps(body).encode()
+        return response
+
+
+@pytest.fixture
+def pilot(app_module, monkeypatch, tmp_path):
+    monkeypatch.setenv("CITRON_BC_ENV", "Sandbox-Citron")
+    monkeypatch.setenv("CITRON_BC_COMPANY", "Demo Canada")
+    monkeypatch.setenv("CITRON_VENDOR_NO", "V100")
+    monkeypatch.setenv("CITRON_GL_ACCOUNT_NO", "6000")
+    app_module.app.config["UPLOAD_FOLDER"] = tmp_path
+    sandbox = Sandbox()
+    monkeypatch.setattr(requests.Session, "request", lambda _session, *a, **kw: sandbox.request(*a, **kw))
+    return _authenticated_client(app_module, monkeypatch), sandbox
+
+
+def review(client, pdf):
+    response = client.post("/", data={"vendor": "citron", "pdfs": (BytesIO(pdf), "citron.pdf")})
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "INV12345" in html and "$123.06" in html
+    assert "$18.15" in html
+    assert 'class="table table-bordered table-hover align-middle"' in html
+    assert 'class="btn btn-success ms-auto create-invoice-btn"' in html
+    assert 'name="invoice_date" class="form-control" type="date" value="2026-12-01"' in html
+    return re.search(r'name="review_token" value="([^"]+)"', html)[1]
+
+
+def test_create_draft_and_resubmit_same_invoice(pilot):
+    client, sandbox = pilot
+    pdf = invoice_pdf()
+    assert 'value="citron"' in client.get("/").get_data(as_text=True)
+    token = review(client, pdf)
+    assert not sandbox.create_calls
+    response = client.post("/citron/create-draft", data={"review_token": token, "due_date": "2027-01-04"})
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "DRAFT-100" in html and "with the source PDF attached" in html
+    assert "simulated" not in html.lower() and "preview" not in html.lower()
+    assert sandbox.pdf == pdf
+    assert sandbox.create_calls == [{
+        "vendorNumber": "V100", "vendorInvoiceNumber": "INV12345", "invoiceDate": "2026-12-01",
+        "dueDate": "2027-01-04", "pricesIncludeTax": False,
+        "purchaseInvoiceLines": [{"lineType": "Account", "lineObjectNumber": "6000", "quantity": 6,
+                                  "unitCost": 18.15, "description": "Citron Hygiene service 2026-12-01 to 2026-12-31"}],
+    }]
+    sandbox.invoice["status"] = "Paid"
+    token = review(client, pdf)
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert "already exists" in response.get_data(as_text=True)
+    assert len(sandbox.create_calls) == 1
+
+
+def test_attachment_retry_keeps_the_same_draft(pilot):
+    client, sandbox = pilot
+    pdf = invoice_pdf()
+    token = review(client, pdf)
+    sandbox.fail_attachment = True
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 502
+    assert "Draft DRAFT-100 exists" in response.get_data(as_text=True)
+    assert sandbox.attachment["byteSize"] == 0
+    sandbox.fail_attachment = False
+    sandbox.invoice["totalAmountIncludingTax"] = 108.90
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert response.status_code == 200
+    assert "Check the draft against the PDF before posting" in response.get_data(as_text=True)
+    assert sandbox.pdf == pdf and len(sandbox.create_calls) == 1
+
+
+def test_uncertain_invoice_creation_is_not_reposted(pilot):
+    client, sandbox = pilot
+    sandbox.fail_creation = True
+    token = review(client, invoice_pdf())
+    assert client.post("/citron/create-draft", data={"review_token": token}).status_code == 502
+    sandbox.fail_creation = False
+    response = client.post("/citron/create-draft", data={"review_token": token})
+    assert "previous submission has an unresolved result" in response.get_data(as_text=True)
+    assert len(sandbox.create_calls) == 1
+
+
+def test_invalid_pdf_or_production_configuration_cannot_create(pilot, monkeypatch):
+    client, sandbox = pilot
+    response = client.post("/", data={"vendor": "citron", "pdfs": (BytesIO(invoice_pdf("123.99")), "citron.pdf")})
+    assert response.status_code == 400
+    token = review(client, invoice_pdf())
+    monkeypatch.setenv("CITRON_BC_ENV", "Production")
+    assert 'value="citron"' not in client.get("/").get_data(as_text=True)
+    assert client.post("/", data={"vendor": "citron", "pdfs": (BytesIO(invoice_pdf()), "citron.pdf")}).status_code == 503
+    assert client.post("/citron/create-draft", data={"review_token": token}).status_code == 503
+    assert not sandbox.create_calls
+
+
+def test_citron_is_only_on_the_real_invoice_processor(pilot):
+    from scripts.preview_ui import app as preview_app
+
+    client, _ = pilot
+    assert client.get("/_preview/results/citron").status_code == 404
+    with preview_app.test_client() as preview:
+        assert 'value="citron"' not in preview.get("/").get_data(as_text=True)
+        assert preview.get("/_preview/results/citron").status_code == 404
+        assert preview.post("/citron/create-draft").status_code == 404
+
+
+def test_mismatched_service_line_requires_review(pilot):
+    client, sandbox = pilot
+    pdf = invoice_pdf(line_amount="109.00")
+    response = client.post("/", data={"vendor": "citron", "pdfs": (BytesIO(pdf), "citron.pdf")})
+    assert response.status_code == 400
+    assert "does not match the invoice subtotal" in response.get_data(as_text=True)
+    assert not sandbox.create_calls
+
+
+def test_two_pdfs_get_independent_draft_actions_and_attachments(pilot):
+    client, sandbox = pilot
+    first, second = invoice_pdf(), invoice_pdf(number="INV67890")
+    response = client.post("/", data={"vendor": "citron", "pdfs": [
+        (BytesIO(first), "citron.pdf"), (BytesIO(second), "citron.pdf"),
+    ]})
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert html.count("data-citron-card") == html.count("Create Draft Invoice") == 2
+    first_token, second_token = re.findall(r'name="review_token" value="([^"]+)"', html)
+    assert first_token != second_token
+    assert not sandbox.create_calls
+
+    result = client.post("/citron/create-draft", data={"review_token": second_token, "due_date": "2027-01-05"})
+    assert result.status_code == 200 and "DRAFT-100" in result.get_data(as_text=True)
+    assert "INV12345" not in result.get_data(as_text=True)
+    assert [call["vendorInvoiceNumber"] for call in sandbox.create_calls] == ["INV67890"]
+    assert sandbox.pdf == second
+
+    result = client.post("/citron/create-draft", data={"review_token": first_token})
+    assert result.status_code == 200 and "DRAFT-101" in result.get_data(as_text=True)
+    assert [call["dueDate"] for call in sandbox.create_calls] == ["2027-01-05", "2026-12-31"]
+    assert list(sandbox.pdfs.values()) == [second, first]
+
+
+def test_unreadable_pdf_leaves_other_invoice_ready(pilot):
+    client, sandbox = pilot
+    response = client.post("/", data={"vendor": "citron", "pdfs": [
+        (BytesIO(b"broken"), "bad.pdf"), (BytesIO(invoice_pdf()), "citron.pdf"),
+    ]})
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "bad.pdf" in html and "check that it is readable" in html
+    assert html.count("data-citron-card") == 2 and html.count("Create Draft Invoice") == 1
+    assert not sandbox.create_calls
+
+
+def test_upload_limit_applies_to_the_whole_batch(pilot, app_module, monkeypatch):
+    client, sandbox = pilot
+    pdf = invoice_pdf()
+    monkeypatch.setattr(app_module, "CITRON_MAX_UPLOAD_BYTES", len(pdf) + 1)
+    response = client.post("/", data={"vendor": "citron", "pdfs": [
+        (BytesIO(pdf), "first.pdf"), (BytesIO(pdf), "second.pdf"),
+    ]})
+    assert response.status_code == 400
+    assert "25 MB or smaller in total" in response.get_data(as_text=True)
+    assert not sandbox.create_calls

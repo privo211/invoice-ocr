@@ -123,6 +123,11 @@ def test_stats_maintenance_keeps_operation_and_result(offline_ui_app, monkeypatc
 
 
 def test_home_keeps_multipart_upload_fields_and_vendor_destinations(offline_ui_app, monkeypatch):
+    monkeypatch.setenv("CITRON_BC_ENV", "Sandbox-Citron")
+    monkeypatch.setenv("CITRON_BC_COMPANY", "Demo Canada")
+    monkeypatch.setenv("CITRON_VENDOR_NO", "V100")
+    monkeypatch.setenv("CITRON_GL_ACCOUNT_NO", "6000")
+
     class UploadParser(HTMLParser):
         def __init__(self):
             super().__init__()
@@ -162,9 +167,12 @@ def test_home_keeps_multipart_upload_fields_and_vendor_destinations(offline_ui_a
     assert "multiple" in parser.file_input
     assert "disabled" not in parser.file_input
     assert parser.vendor_select is not None
-    assert parser.vendors == ["sakata", "hm_clause", "seminis", "nunhems", "syngenta", "kamterter", "kamterter_us", "kamterter_shipping"]
+    assert parser.vendors == [
+        "sakata", "hm_clause", "seminis", "nunhems", "syngenta", "kamterter", "kamterter_us", "kamterter_shipping", "citron",
+    ]
     assert '<option value="nunhems">Nunhems (LIVE)</option>' in html
     assert '<option value="kamterter_shipping">Kamterter: Shipping Report (SANDBOX)</option>' in html
+    assert '<option value="citron">Citron Hygiene (SANDBOX)</option>' in html
 
 
 @pytest.mark.parametrize(("vendor", "destination"), [

@@ -1,7 +1,7 @@
 #app.py
 
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
-from itsdangerous import BadSignature, URLSafeSerializer
+from itsdangerous import BadSignature, URLSafeSerializer, URLSafeTimedSerializer
 from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 import os
@@ -10,7 +10,7 @@ import re
 from math import isfinite
 import fitz
 import requests
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import difflib
 from difflib import get_close_matches
@@ -18,7 +18,11 @@ import msal
 from dotenv import load_dotenv
 from functools import cache, wraps
 from multiprocessing import Pool, cpu_count
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from uuid import uuid4
+from citron_purchasing import CitronDraftError, create_citron_draft
+from vendor_extractors.citron import extract_citron_invoice
 from vendor_extractors.sakata import load_package_descriptions, get_po_items
 from vendor_extractors.hm_clause import extract_hm_clause_data_from_bytes, find_best_hm_clause_package_description
 from vendor_extractors.kamterter import extract_kamterter_data_from_bytes
@@ -45,6 +49,9 @@ UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 app.secret_key = os.environ["SECRET_KEY"]
 kamterter_review = URLSafeSerializer(app.secret_key, salt="kamterter-us-review")
+citron_review = URLSafeTimedSerializer(app.secret_key, salt="citron-review")
+CITRON_REVIEW_SECONDS = 8 * 60 * 60
+CITRON_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 app.permanent_session_lifetime = timedelta(hours=8)
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
@@ -832,6 +839,116 @@ def fix_stats():
     return render_template("message.html", title="Stats Maintenance", message=message,
                            action_endpoint="logs", action_label="Back to Logs")
 
+def _citron_settings():
+    settings = {
+        "environment": os.environ.get("CITRON_BC_ENV", "").strip(),
+        "company": urllib.parse.unquote(os.environ.get("CITRON_BC_COMPANY", BC_COMPANY)).strip(),
+        "vendor_no": os.environ.get("CITRON_VENDOR_NO", "").strip(),
+        "account_no": os.environ.get("CITRON_GL_ACCOUNT_NO", "").strip(),
+    }
+    if all(settings.values()) and re.fullmatch(r"sandbox[\w-]*", settings["environment"], re.IGNORECASE):
+        return settings
+    return None
+
+
+@app.context_processor
+def citron_upload_availability():
+    return {"citron_enabled": _citron_settings() is not None}
+
+
+def _render_citron(invoice, token, *, error=None, result=None, status=200):
+    card = {"invoice": invoice, "review_token": token, "error": error, "result": result}
+    return render_template("results_citron.html", cards=[card], settings=_citron_settings()), status
+
+
+def _review_citron_upload():
+    settings = _citron_settings()
+    if not settings:
+        return _render_citron(None, None, error="Citron invoice processing is unavailable. Contact your administrator.", status=503)
+
+    files = [file for file in request.files.getlist("pdfs") if file.filename]
+    if not files:
+        return _render_citron(None, None, error="Upload one or more Citron invoice PDFs.", status=400)
+
+    documents = []
+    remaining = CITRON_MAX_UPLOAD_BYTES
+    for file in files:
+        contents = file.read(remaining + 1)
+        remaining -= len(contents)
+        if remaining < 0:
+            return _render_citron(None, None, error="Citron uploads must be 25 MB or smaller in total.", status=400)
+        documents.append((secure_filename(file.filename) or "Uploaded file", contents, file.filename.lower().endswith(".pdf")))
+
+    directory = Path(app.config["UPLOAD_FOLDER"]) / "citron"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cutoff = time.time() - CITRON_REVIEW_SECONDS
+    for expired in directory.glob("review-*.pdf"):
+        try:
+            if expired.stat().st_mtime < cutoff:
+                expired.unlink()
+        except FileNotFoundError:
+            pass
+    owner = session.setdefault("citron_owner", uuid4().hex)
+    cards = []
+    for filename, contents, is_pdf in documents:
+        try:
+            if not is_pdf:
+                raise ValueError("Upload a Citron invoice PDF for this file.")
+            invoice = extract_citron_invoice(contents)
+        except ValueError as exc:
+            cards.append({"filename": filename, "error": str(exc)})
+            continue
+
+        invoice["filename"] = filename
+        with NamedTemporaryFile(dir=directory, prefix="review-", suffix=".pdf", delete=False) as stored:
+            stored.write(contents)
+        token = citron_review.dumps({"owner": owner, "file": Path(stored.name).name, "invoice": invoice})
+        cards.append({"invoice": invoice, "review_token": token})
+
+    status = 200 if any(card.get("invoice") for card in cards) else 400
+    return render_template("results_citron.html", cards=cards, settings=settings), status
+
+
+@app.post("/citron/create-draft")
+@login_required
+def create_citron_invoice():
+    token = request.form.get("review_token", "")
+    try:
+        review = citron_review.loads(token, max_age=CITRON_REVIEW_SECONDS)
+        if review["owner"] != session.get("citron_owner"):
+            raise BadSignature("Wrong Citron review session")
+    except BadSignature:
+        return _render_citron(None, None, error="This review expired. Upload the Citron invoice again.", status=400)
+
+    invoice = review["invoice"].copy()
+    settings = _citron_settings()
+    if not settings:
+        return _render_citron(invoice, token, error="Configure the Citron sandbox before creating drafts.", status=503)
+
+    for field in ("invoice_date", "due_date"):
+        invoice[field] = request.form.get(field, invoice[field])
+    try:
+        invoice_date = date.fromisoformat(invoice["invoice_date"])
+        due_date = date.fromisoformat(invoice["due_date"])
+        if due_date < invoice_date:
+            raise ValueError("Due date precedes invoice date")
+        invoice.update(invoice_date=invoice_date.isoformat(), due_date=due_date.isoformat())
+    except ValueError:
+        return _render_citron(invoice, token, error="Enter valid invoice and due dates. The due date must be on or after the invoice date.", status=400)
+
+    pdf_path = Path(app.config["UPLOAD_FOLDER"]) / "citron" / review["file"]
+    if not pdf_path.is_file():
+        return _render_citron(None, None, error="This review expired. Upload the Citron invoice again.", status=400)
+    try:
+        result = create_citron_draft(BC_TENANT, session["user_token"], settings, invoice, pdf_path)
+    except CitronDraftError as exc:
+        return _render_citron(invoice, token, error=str(exc), status=502)
+    except (requests.RequestException, OSError, ValueError, KeyError, TypeError):
+        app.logger.warning("Could not confirm the Citron draft or attachment for invoice %s", invoice["number"])
+        return _render_citron(invoice, token, error="Could not confirm the draft or attachment. Retry to check Business Central before another draft is created.", status=502)
+    return _render_citron(invoice, token, result=result)
+
+
 # Main route
 @app.route("/", methods=["GET", "POST"])
 @login_required
@@ -840,6 +957,8 @@ def index():
     user_token = session.get("user_token")
     if request.method == "POST":
         vendor = request.form.get("vendor")
+        if vendor == "citron":
+            return _review_citron_upload()
         environment = get_bc_env(vendor) if vendor == "nunhems" else "Production"
         if vendor != "kamterter_us" and not token_is_valid(user_token, environment=environment):
             session.pop("user_token", None)

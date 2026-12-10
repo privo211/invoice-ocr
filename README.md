@@ -267,6 +267,42 @@ flask --app app run --host 0.0.0.0 --port 5001
 
 Open [http://localhost:5001](http://localhost:5001).
 
+### Citron Hygiene sandbox pilot
+
+Set these values in the existing application environment with the Canadian
+Citron vendor and G/L account approved for the pilot.
+
+```dotenv
+CITRON_BC_ENV=<sandbox-name>
+CITRON_BC_COMPANY=<sandbox-company-name>
+CITRON_VENDOR_NO=<citron-vendor-number>
+CITRON_GL_ACCOUNT_NO=<expense-g-l-account-number>
+```
+
+The vendor appears in the Invoice Processor when sandbox settings are complete.
+The pilot accepts sandbox names beginning with `Sandbox` and uses `BC_COMPANY`
+when `CITRON_BC_COMPANY` is omitted. The signed-in user needs permission to read
+and create purchase invoice drafts and document attachments in that sandbox.
+Check the vendor and G/L defaults for dimensions and HST during the first run.
+
+Select **Citron Hygiene (SANDBOX)** and upload one or more invoice PDFs, up to
+25 MB total. Review the dates and totals on each card, then select **Create
+Draft Invoice** on the card you want to submit. The pre-tax amount goes on one G/L
+line for the service period. When one service line reconciles to the subtotal,
+the pilot preserves the PDF quantity and unit price. The result gives the BC
+draft number and flags discrepancies against the review. Review, post, and pay
+through the usual BC flow.
+
+Keep the `uploads/citron` directory private and shared by the app's workers on
+the same host. A review expires after eight hours. New Citron uploads clean up
+expired PDFs. If a draft creation timed out and BC has no matching invoice,
+reconcile the original request before clearing the matching
+`<scope>-<invoice-number>.state` file whose contents are `pending`. This lets the
+user retry without risking a second invoice while the first request is still
+processing.
+
+Run the offline pilot checks with `python3 -m pytest -q test_citron_workflow.py`.
+
 ### Preview the UI with sample data
 
 The Blue Canvas interface uses Georgia page titles, a static texture, shared light

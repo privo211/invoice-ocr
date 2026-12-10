@@ -1,0 +1,139 @@
+"""Create or recover a Citron draft in the configured Business Central sandbox."""
+
+from decimal import Decimal, InvalidOperation
+from fcntl import LOCK_EX, flock
+from hashlib import sha256
+from urllib.parse import quote
+from uuid import UUID
+
+import requests
+
+
+class CitronDraftError(Exception):
+    """A problem the pilot can explain without exposing credentials or API payloads."""
+
+
+def _quoted(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _check_response(response):
+    if response.status_code in (401, 403):
+        raise CitronDraftError("Check your sandbox permissions and sign in again before retrying.")
+    if response.status_code >= 300:
+        raise CitronDraftError(f"Business Central could not complete the request (HTTP {response.status_code}). Check the draft or sandbox setup before retrying.")
+    return response
+
+
+def _attach_pdf(call, invoice_id, invoice_number, pdf_path):
+    name = f"Citron-{invoice_number}.pdf"
+    matches = call("GET", f"purchaseInvoices({invoice_id})/documentAttachments", params={
+        "$filter": f"fileName eq {_quoted(name)}",
+    }).json()["value"]
+    if len(matches) > 1:
+        raise CitronDraftError("Multiple copies of the source attachment exist. Review them on the draft.")
+    if matches and matches[0]["byteSize"] > 0:
+        if matches[0]["byteSize"] != pdf_path.stat().st_size:
+            raise CitronDraftError("The draft already has a different copy of the source PDF.")
+        return
+    if not matches:
+        matches = [call("POST", "documentAttachments", json={
+            "parentId": invoice_id, "parentType": "Purchase Invoice", "fileName": name,
+        }).json()]
+    attachment_id = UUID(matches[0]["id"])
+    with pdf_path.open("rb") as source:
+        call("PATCH", f"documentAttachments({attachment_id})/attachmentContent", data=source, headers={
+            "Content-Type": "application/pdf", "If-Match": "*",
+        })
+
+
+def _write_state(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(value, encoding="ascii")
+    temporary.replace(path)
+
+
+def _ensure_draft(call, settings, invoice, pdf_path, state_path):
+    state = state_path.read_text(encoding="ascii") if state_path.exists() else ""
+    matches = call("GET", "purchaseInvoices", params={
+        "$filter": (f"vendorNumber eq {_quoted(settings['vendor_no'])} and "
+                    f"vendorInvoiceNumber eq {_quoted(invoice['number'])}"),
+        "$top": 2,
+    }).json()["value"]
+    if len(matches) > 1:
+        raise CitronDraftError("Multiple matching invoices already exist in Business Central. Review them before continuing.")
+
+    if matches:
+        draft = matches[0]
+        if state != str(UUID(draft["id"])):
+            return {"number": draft["number"], "existing": True}
+    elif state:
+        raise CitronDraftError("A previous submission has an unresolved result. Reconcile it in the sandbox before retrying.")
+    else:
+        _write_state(state_path, "pending")
+        response = call("POST", "purchaseInvoices", checked=False, json={
+            "vendorNumber": settings["vendor_no"],
+            "vendorInvoiceNumber": invoice["number"],
+            "invoiceDate": invoice["invoice_date"],
+            "dueDate": invoice["due_date"],
+            "pricesIncludeTax": False,
+            "purchaseInvoiceLines": [{
+                "lineType": "Account",
+                "lineObjectNumber": settings["account_no"],
+                "description": f"Citron Hygiene service {invoice['period_start']} to {invoice['period_end']}",
+                "quantity": float(Decimal(invoice.get("quantity", "1"))),
+                "unitCost": float(Decimal(invoice.get("unit_cost", invoice["subtotal"]))),
+            }],
+        })
+        # A timeout or server error could arrive after the draft committed. Keep the marker in that case.
+        if response.status_code in (400, 401, 403, 404, 409, 422, 429):
+            state_path.unlink()
+        created_id = str(UUID(_check_response(response).json()["id"]))
+        _write_state(state_path, created_id)
+        draft = call("GET", f"purchaseInvoices({created_id})").json()
+
+    if draft.get("status") != "Draft":
+        return {"number": draft["number"], "existing": True}
+    draft_id = str(UUID(draft["id"]))
+    try:
+        _attach_pdf(call, draft_id, invoice["number"], pdf_path)
+    except CitronDraftError as exc:
+        raise CitronDraftError(f"Draft {draft['number']} exists. {exc}") from exc
+    except (requests.RequestException, OSError, ValueError, KeyError, TypeError) as exc:
+        raise CitronDraftError(
+            f"Draft {draft['number']} exists. The source PDF attachment could not be confirmed. "
+            "Retry from this page to check or attach it to the same draft."
+        ) from exc
+    try:
+        amounts_match = all(Decimal(str(draft[bc_field])) == Decimal(invoice[field]) for bc_field, field in (
+            ("totalAmountExcludingTax", "subtotal"), ("totalTaxAmount", "tax"), ("totalAmountIncludingTax", "total"),
+        ))
+    except (KeyError, InvalidOperation):
+        amounts_match = False
+    dates_match = draft.get("invoiceDate") == invoice["invoice_date"] and draft.get("dueDate") == invoice["due_date"]
+    return {"number": draft["number"], "existing": False, "matches_review": amounts_match and dates_match}
+
+
+def create_citron_draft(tenant, token, settings, invoice, pdf_path):
+    scope = "\0".join((tenant, settings["environment"], settings["company"], settings["vendor_no"]))
+    prefix = sha256(scope.casefold().encode()).hexdigest()[:16]
+    state_path = pdf_path.parent / f"{prefix}-{invoice['number']}.state"
+    api = f"https://api.businesscentral.dynamics.com/v2.0/{quote(tenant, safe='')}/{quote(settings['environment'], safe='')}/api/v2.0"
+
+    with state_path.with_suffix(".lock").open("a") as lock, requests.Session() as http:
+        # DocFlow's local upload directory is shared by its worker processes.
+        flock(lock, LOCK_EX)
+        http.headers.update({"Authorization": f"Bearer {token}"})
+        company_response = _check_response(http.get(f"{api}/companies", params={
+            "$filter": f"name eq {_quoted(settings['company'])}",
+        }, timeout=30, allow_redirects=False))
+        companies = company_response.json()["value"]
+        if len(companies) != 1:
+            raise CitronDraftError("The configured Citron sandbox company could not be resolved uniquely.")
+        company_api = f"{api}/companies({UUID(companies[0]['id'])})"
+
+        def call(method, endpoint, *, checked=True, **kwargs):
+            response = http.request(method, f"{company_api}/{endpoint}", timeout=30, allow_redirects=False, **kwargs)
+            return _check_response(response) if checked else response
+
+        return _ensure_draft(call, settings, invoice, pdf_path, state_path)
