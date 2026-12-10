@@ -17,6 +17,7 @@ from purchase_invoice_api import PURCHASE_INVOICE_API, purchase_header_payload, 
 logger = logging.getLogger(__name__)
 
 CITRON_LOCATION_CODE = "THOROLD"
+CITRON_PURCHASER_CODE = "ANNAH"
 CITRON_TAX_GROUP_CODE = "SUPPLIES"
 CITRON_DIMENSIONS = {"DEPARTMENT": "ADM-GEN", "VENDOR": "SUPPLIES"}
 CITRON_VENDOR_NAME = "Citron Hygiene Canada Inc."
@@ -157,11 +158,16 @@ def _ensure_service_line(call, draft, account_no, invoice, location_id):
         raise CitronDraftError("Business Central did not return the expected Citron service line.")
 
 
-def _apply_invoice_dates(call, draft, invoice):
-    expected = {"invoiceDate": invoice["invoice_date"], "dueDate": invoice["due_date"], "pricesIncludeTax": False}
+def _apply_invoice_header_fields(call, draft, invoice):
+    expected = {
+        "invoiceDate": invoice["invoice_date"],
+        "dueDate": invoice["due_date"],
+        "pricesIncludeTax": False,
+        "purchaser": CITRON_PURCHASER_CODE,
+    }
     changes = {field: value for field, value in expected.items() if draft.get(field) != value}
     if changes:
-        call("PATCH", f"purchaseInvoices({UUID(draft['id'])})", operation="setting the Citron invoice dates and tax basis",
+        call("PATCH", f"purchaseInvoices({UUID(draft['id'])})", operation="setting the Citron invoice dates, tax basis, and purchaser",
              headers={"If-Match": draft["@odata.etag"]}, json=changes)
 
 
@@ -224,7 +230,7 @@ def _ensure_draft(call, settings, invoice, source, state_path):
     if stage == "lines":
         try:
             draft = _ensure_header_location(call, draft, header)
-            _apply_invoice_dates(call, draft, invoice)
+            _apply_invoice_header_fields(call, draft, invoice)
             _ensure_service_line(call, draft, settings["account_no"], invoice, location_id or _location_id(call))
         except CitronDraftError as exc:
             raise CitronDraftError(f"Invoice {draft['number']} exists. {exc}") from exc

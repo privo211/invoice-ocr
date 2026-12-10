@@ -76,7 +76,7 @@ class Sandbox:
             self.invoice = self.invoices[invoice_id] = {
                 "vendorNumber": "12444", "vendorInvoiceNumber": data["Vendor_Invoice_No"],
                 "number": f"PI-{99 + self.invoice_count}", "id": invoice_id, "status": "Draft",
-                "invoiceDate": "2026-12-02", "dueDate": "2026-12-15", "pricesIncludeTax": True,
+                "invoiceDate": "2026-12-02", "dueDate": "2026-12-15", "pricesIncludeTax": True, "purchaser": "OTHER",
                 "totalAmountExcludingTax": 0, "totalTaxAmount": 0, "totalAmountIncludingTax": 0,
                 "@odata.etag": 'W/"header"',
             }
@@ -261,6 +261,7 @@ def test_create_invoice_and_retry_same_upload(pilot, caplog):
     line, = sandbox.lines[sandbox.invoice["id"]]
     assert sandbox.invoice["invoiceDate"] == "2026-12-01" and sandbox.invoice["dueDate"] == "2027-01-04"
     assert sandbox.invoice["pricesIncludeTax"] is False
+    assert sandbox.invoice["purchaser"] == "ANNAH"
     assert {key: value for key, value in line.items() if key not in {"id", "@odata.etag"}} == {
         "sequence": 10000, "lineType": "Account", "lineObjectNumber": "608300", "quantity": 6,
         "locationId": LOCATION_ID, "taxCode": "SUPPLIES", "unitCost": 18.15, "discountPercent": 0,
@@ -284,6 +285,7 @@ def test_corrects_header_location_if_business_central_restores_its_default(pilot
     invoice_id = sandbox.invoice["id"]
     assert sandbox.header_locations[invoice_id] == "THOROLD"
     assert sandbox.header_location_patches == [{"Location_Code": "THOROLD"}]
+    assert sandbox.invoice["purchaser"] == "ANNAH"
     line, = sandbox.lines[invoice_id]
     assert line["locationId"] == LOCATION_ID
 

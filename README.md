@@ -290,8 +290,8 @@ through the usual BC flow.
 Citron uses Kamterter’s `PurchaseHeaders` and `PurchaseLines` API to create the
 invoice and its service line. Citron sets the header to `THOROLD` through
 `PurchaseHeaders.Location_Code` (requires PurchaseHeaderAPI 1.0.0.2 or later).
-The standard API supplies the due date, tax, line location, dimensions, and
-attachment. Each new upload can create a new unposted
+The standard API supplies Purchaser Code `ANNAH`, due date, tax, line location,
+dimensions, and attachment. Each new upload can create a new unposted
 invoice, including a repeat upload of the same PDF. Retrying from the same card
 resumes that upload’s submission.
 
